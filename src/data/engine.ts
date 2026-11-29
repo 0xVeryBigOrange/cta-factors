@@ -1,11 +1,11 @@
 import type { Derivatives } from "../factors/catalog";
 import type { Candle, Timeframe, WatchItem } from "../types";
-import { TIMEFRAMES, timeframeMs } from "../types";
+import { TIMEFRAMES } from "../types";
 import { BINANCE_INTERVAL, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
 import { fetchDerivatives } from "./derivatives";
 import { fetchYahooCandles, loadEquityFile, rowsToCandles, clearEquityFileCache, type EquityFile, type EquitySeriesKey } from "./equities";
 import { isAbort } from "./http";
-import { resample } from "./resample";
+import { resampleUsCashSession } from "./resample";
 import { displayName, tencentPreset } from "./symbols";
 import { fetchTencentKlines, fetchTencentQuotes, resolveTencentCode } from "./tencent";
 
@@ -358,12 +358,12 @@ class Engine {
         : { status: "empty", candles: [], source: "Yahoo Finance", updatedAt, final: true, error: "该周期没有数据" };
     }
     const hourly = rowsToCandles(file.series["1h"], "1h", file.price);
-    const fourHour = hourly.length ? resample(hourly, timeframeMs("4h")) : [];
+    const fourHour = hourly.length ? resampleUsCashSession(hourly) : [];
     next[seriesKey(item, "4h")] = fourHour.length
       ? {
           status: "ready",
           candles: fourHour,
-          source: "Yahoo Finance · 1小时聚合",
+          source: "Yahoo Finance · 纽约时段聚合",
           updatedAt,
           asOf: fourHour.at(-1)?.time,
           cacheFetchedAt: cacheStamp(file, "1h"),
@@ -405,9 +405,9 @@ class Engine {
         : { status: "empty", candles: [], final: true, error: "该周期没有数据", updatedAt };
     }
     const hourly = bundles.find((bundle) => bundle.tf === "1h")?.candles ?? [];
-    const fourHour = hourly.length ? resample(hourly, timeframeMs("4h")) : [];
+    const fourHour = hourly.length ? resampleUsCashSession(hourly) : [];
     next[seriesKey(item, "4h")] = fourHour.length
-      ? { status: "ready", candles: fourHour, source: "Yahoo Finance · 1小时聚合", updatedAt, asOf: fourHour.at(-1)?.time, cacheFetchedAt: updatedAt }
+      ? { status: "ready", candles: fourHour, source: "Yahoo Finance · 纽约时段聚合", updatedAt, asOf: fourHour.at(-1)?.time, cacheFetchedAt: updatedAt }
       : { status: "empty", candles: [], final: true, error: "缺少 1 小时 K 线", updatedAt };
     this.series = next;
     const daily = bundles.find((bundle) => bundle.tf === "1d")?.candles;
