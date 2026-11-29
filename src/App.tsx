@@ -28,7 +28,7 @@ function describeSources(sources: string[]): string {
     if (source.includes("Yahoo")) add("Yahoo Finance");
     else if (source.includes("腾讯")) add("腾讯行情");
     else add(source.split(" · ")[0]);
-    if (source.includes("聚合")) add("4小时由1小时聚合");
+    if (source.includes("聚合")) add("4小时按纽约时段聚合");
   }
   return labels.join(" · ");
 }
