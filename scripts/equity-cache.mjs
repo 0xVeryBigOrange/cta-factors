@@ -75,24 +75,126 @@ export function mergeEquityFile(fresh, previous) {
 
 const SPLIT_WEEK_MS = 6 * 24 * 60 * 60 * 1000;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CLOSE_MINUTE = 16 * 60;
+const EARLY_CLOSE_MINUTE = 13 * 60;
+const INTERVAL_MS = {
+  "5m": 5 * 60_000,
+  "15m": 15 * 60_000,
+  "30m": 30 * 60_000,
+  "1h": 60 * 60_000,
+  "60m": 60 * 60_000,
+  "1d": 24 * 60 * 60_000,
+  "1w": 7 * 24 * 60 * 60_000,
+  "1wk": 7 * 24 * 60 * 60_000,
+};
+
+/**
+ * NYSE full closures, America/New_York dates. freshness.ts uses this list.
+ * Source: https://www.nyse.com/markets/hours-calendars (2026–2028).
+ * January 1, 2028 falls on Saturday and is not observed.
+ */
+const NYSE_CLOSED = new Set([
+  "2026-01-01",
+  "2026-01-19",
+  "2026-02-16",
+  "2026-04-03",
+  "2026-05-25",
+  "2026-06-19",
+  "2026-07-03",
+  "2026-09-07",
+  "2026-11-26",
+  "2026-12-25",
+  "2027-01-01",
+  "2027-01-18",
+  "2027-02-15",
+  "2027-03-26",
+  "2027-05-31",
+  "2027-06-18",
+  "2027-07-05",
+  "2027-09-06",
+  "2027-11-25",
+  "2027-12-24",
+  "2028-01-17",
+  "2028-02-21",
+  "2028-04-14",
+  "2028-05-29",
+  "2028-06-19",
+  "2028-07-04",
+  "2028-09-04",
+  "2028-11-23",
+  "2028-12-25",
+]);
+
+/** Published 13:00 America/New_York early closes for 2026–2028. */
+const NYSE_EARLY_CLOSE = new Set(["2026-11-27", "2026-12-24", "2027-11-26", "2028-07-03", "2028-11-24"]);
+
+const NY = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York",
+  hourCycle: "h23",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  weekday: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+});
 
 function finiteNumber(value) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function nyParts(utcMs) {
+  const bag = {};
+  for (const part of NY.formatToParts(new Date(utcMs))) bag[part.type] = part.value;
+  const hour = Number(bag.hour) % 24;
+  return {
+    year: Number(bag.year),
+    month: Number(bag.month),
+    day: Number(bag.day),
+    weekday: WEEKDAYS.indexOf(bag.weekday),
+    minutes: hour * 60 + Number(bag.minute),
+  };
+}
+
+function dateKey(year, month, day) {
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Cash close in minutes from midnight, or null when the NYSE cash market is shut. */
+export function nyseCashCloseMinute(year, month, day) {
+  const weekday = new Date(Date.UTC(year, month - 1, day, 12)).getUTCDay();
+  if (weekday === 0 || weekday === 6) return null;
+  const key = dateKey(year, month, day);
+  if (NYSE_CLOSED.has(key)) return null;
+  if (NYSE_EARLY_CLOSE.has(key)) return EARLY_CLOSE_MINUTE;
+  return CLOSE_MINUTE;
+}
+
 /** Monday 00:00 America/New_York, which is where Yahoo stamps a weekly bar. */
 function isYahooWeekOpen(utcMs) {
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: "America/New_York",
-    hourCycle: "h23",
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  const bag = {};
-  for (const part of fmt.formatToParts(new Date(utcMs))) bag[part.type] = part.value;
-  const hour = Number(bag.hour) % 24;
-  return WEEKDAYS.indexOf(bag.weekday) === 1 && hour === 0 && Number(bag.minute) === 0;
+  const parts = nyParts(utcMs);
+  return parts.weekday === 1 && parts.minutes === 0;
+}
+
+/**
+ * Drop Yahoo's post-close quote when it opens on the cash close, one bar
+ * after the previous print. The 2026-11-27 early close left a ranged,
+ * zero-volume 13:00 bar on 5m/15m/30m, so a flat OHLC check does not see it.
+ * A longer gap is the last in-session bucket restamped onto the close
+ * (the early-close 1h bar). Those prices stay.
+ */
+function popSessionClosePrint(points, interval) {
+  const step = INTERVAL_MS[interval];
+  if (!step || points.length < 2) return null;
+  const last = points[points.length - 1];
+  if (last.volume !== 0) return null;
+  const wall = nyParts(last.time);
+  const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
+  if (closeMinute == null || wall.minutes < closeMinute) return null;
+  const gap = last.time - points[points.length - 2].time;
+  if (!(gap > 0 && gap <= step + 60_000)) return null;
+  points.pop();
+  return last;
 }
 
 function isFlatPrint(bar) {
@@ -102,7 +204,8 @@ function isFlatPrint(bar) {
 /**
  * Repair a Yahoo chart series before it is stored or drawn.
  * After the cash close Yahoo often nulls the daily close, appends a zero-volume
- * print of the last price, and leaves the current session as its own weekly bar
+ * print of the last price (flat, or with a high/low and stamped at 16:00 or a
+ * 13:00 early close), and leaves the current session as its own weekly bar
  * stamped at the quote time instead of folding it into Monday's candle.
  * Rows are chronological `[time, open, high, low, close, volume]`; close may be null.
  */
@@ -132,6 +235,10 @@ export function normalizeYahooBars(rows, interval, regularMarketPrice) {
   let printPrice = null;
   if (isFlatPrint(points[points.length - 1])) {
     printPrice = points.pop().close;
+  }
+  if (points.length) {
+    const ranged = popSessionClosePrint(points, interval);
+    if (printPrice == null && ranged?.close != null) printPrice = ranged.close;
   }
   if (!points.length) return [];
 
