@@ -113,6 +113,55 @@ describe("yahoo close prints", () => {
     expect(normalizeYahooBars(rows, "1h")).toEqual(rows);
   });
 
+  it("keeps a zero-volume bar while the regular session is still open", () => {
+    const rows = [
+      [at("2026-11-25T17:55:00Z"), 10, 11, 9, 10, 5],
+      [at("2026-11-25T18:00:00Z"), 10, 11, 9, 10.2, 0],
+    ];
+    expect(normalizeYahooBars(rows, "5m")).toEqual(rows);
+  });
+
+  it("drops a ranged zero-volume print that opens on the 16:00 close", () => {
+    const last = [at("2026-11-25T20:55:00Z"), 716.74, 718.41, 716.15, 716.71, 3_693_325];
+    const bars = normalizeYahooBars(
+      [last, [at("2026-11-25T21:00:00Z"), 716.7, 717.2, 716.4, 716.9, 0]],
+      "5m",
+    );
+    expect(bars).toEqual([last]);
+  });
+
+  it("drops the 13:00 early-close print on 5m and keeps the last traded bar", () => {
+    const traded = [at("2026-11-27T17:55:00Z"), 358.57, 358.76, 357.46, 358.7, 1_888_965];
+    const bars = normalizeYahooBars(
+      [traded, [at("2026-11-27T18:00:00Z"), 358.54, 359, 358.54, 358.98, 0]],
+      "5m",
+    );
+    expect(bars).toEqual([traded]);
+  });
+
+  it("drops a daylight-saving early-close print stamped at 13:00 New York", () => {
+    const traded = [at("2028-07-03T16:55:00Z"), 100, 101, 99, 100.5, 20];
+    const bars = normalizeYahooBars([traded, [at("2028-07-03T17:00:00Z"), 100.4, 101.2, 100.1, 100.8, 0]], "5m");
+    expect(bars).toEqual([traded]);
+  });
+
+  it("keeps the early-close hourly bar Yahoo restamps onto 13:00", () => {
+    const prior = [at("2026-11-27T16:30:00Z"), 356.92, 358.55, 356.86, 357.99, 3_226_693];
+    const partial = [at("2026-11-27T18:00:00Z"), 358.02, 359.07, 357.46, 358.75, 0];
+    expect(normalizeYahooBars([prior, partial], "1h")).toEqual([prior, partial]);
+  });
+
+  it("uses the ranged close print only to fill a missing previous close", () => {
+    const bars = normalizeYahooBars(
+      [
+        [at("2026-11-27T17:55:00Z"), 358.57, 358.76, 357.46, null, 1_888_965],
+        [at("2026-11-27T18:00:00Z"), 358.54, 359, 358.54, 358.98, 0],
+      ],
+      "5m",
+    );
+    expect(bars).toEqual([[at("2026-11-27T17:55:00Z"), 358.57, 358.98, 357.46, 358.98, 1_888_965]]);
+  });
+
   it("fills a null daily close from the official price without moving a finished bar", () => {
     const tuesday = [at("2026-11-24T14:30:00Z"), 715.15, 720.93, 712.14, 718.78, 64_343_200];
     const bars = normalizeYahooBars(
