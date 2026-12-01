@@ -151,6 +151,30 @@ describe("yahoo close prints", () => {
     expect(normalizeYahooBars([prior, partial], "1h")).toEqual([prior, partial]);
   });
 
+  it("drops a close print that sits ahead of the next session", () => {
+    const traded = [at("2026-11-27T17:55:00Z"), 358.57, 358.76, 357.46, 358.7, 1_888_965];
+    const quote = [at("2026-11-27T18:00:00Z"), 358.54, 359, 358.54, 358.98, 0];
+    const monday = [at("2026-11-30T14:35:00Z"), 359.05, 359.44, 352.13, 354, 6_000];
+    expect(normalizeYahooBars([traded, quote, monday], "5m")).toEqual([traded, monday]);
+    const halfHour = [at("2026-11-27T17:30:00Z"), 358.02, 359, 357.46, 358.7, 3_742_467];
+    const halfQuote = [at("2026-11-27T18:00:00Z"), 358.77, 359.07, 358.3, 358.75, 0];
+    expect(normalizeYahooBars([halfHour, halfQuote, monday], "30m")).toEqual([halfHour, monday]);
+  });
+
+  it("drops a 5m close print whose previous bar is 15 minutes earlier", () => {
+    const traded = [at("2026-11-27T17:45:00Z"), 726.27, 726.27, 725.76, 725.92, 279_031];
+    const quote = [at("2026-11-27T18:00:00Z"), 728.32, 728.32, 727.54, 728.22, 0];
+    const monday = [at("2026-11-30T14:35:00Z"), 730, 731, 729, 730.5, 100];
+    expect(normalizeYahooBars([traded, quote, monday], "5m")).toEqual([traded, monday]);
+  });
+
+  it("keeps the restamped early-close hour after the next session is appended", () => {
+    const prior = [at("2026-11-27T16:30:00Z"), 356.92, 358.55, 356.86, 357.99, 3_226_693];
+    const partial = [at("2026-11-27T18:00:00Z"), 358.02, 359.07, 357.46, 358.75, 0];
+    const monday = [at("2026-11-30T14:30:00Z"), 359.05, 359.44, 352.13, 354, 6_117_918];
+    expect(normalizeYahooBars([prior, partial, monday], "1h")).toEqual([prior, partial, monday]);
+  });
+
   it("uses the ranged close print only to fill a missing previous close", () => {
     const bars = normalizeYahooBars(
       [

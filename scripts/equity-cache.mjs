@@ -177,24 +177,47 @@ function isYahooWeekOpen(utcMs) {
 }
 
 /**
- * Drop Yahoo's post-close quote when it opens on the cash close, one bar
- * after the previous print. The 2026-11-27 early close left a ranged,
- * zero-volume 13:00 bar on 5m/15m/30m, so a flat OHLC check does not see it.
- * A longer gap is the last in-session bucket restamped onto the close
- * (the early-close 1h bar). Those prices stay.
+ * Yahoo leaves a zero-volume quote on the cash close (16:00, or 13:00 on a
+ * published early close). On 5m/15m/30m the quote can sit one bar after the
+ * last trade, or further out when the bars in between have a null open and
+ * were already skipped. Once the next session is appended it is no longer
+ * the final row, so a tail-only check keeps it.
+ * The early-close 1h bar is different: the last hour is restamped onto 13:00
+ * and the gap is longer than one hour. That bar stays.
  */
-function popSessionClosePrint(points, interval) {
-  const step = INTERVAL_MS[interval];
-  if (!step || points.length < 2) return null;
-  const last = points[points.length - 1];
-  if (last.volume !== 0) return null;
-  const wall = nyParts(last.time);
+function isSessionCloseQuote(prev, bar, interval) {
+  if (bar.volume !== 0 || !(bar.time > prev.time)) return false;
+  const wall = nyParts(bar.time);
   const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
-  if (closeMinute == null || wall.minutes < closeMinute) return null;
-  const gap = last.time - points[points.length - 2].time;
-  if (!(gap > 0 && gap <= step + 60_000)) return null;
-  points.pop();
-  return last;
+  if (closeMinute == null || wall.minutes < closeMinute) return false;
+  const step = INTERVAL_MS[interval];
+  if (!step) return false;
+  const hourly = interval === "1h" || interval === "60m";
+  if (hourly && bar.time - prev.time > step + 60_000) return false;
+  return true;
+}
+
+function stripSessionCloseQuotes(points, interval) {
+  if (!INTERVAL_MS[interval] || points.length < 2) return null;
+  const kept = [];
+  let tail = null;
+  for (let i = 0; i < points.length; i++) {
+    const bar = points[i];
+    const prev = kept[kept.length - 1];
+    if (prev && isSessionCloseQuote(prev, bar, interval)) {
+      const isTail = i === points.length - 1;
+      if (!isTail && prev.close == null && bar.close != null && bar.close > 0) {
+        prev.close = bar.close;
+        if (bar.close > prev.high) prev.high = bar.close;
+        if (bar.close < prev.low) prev.low = bar.close;
+      }
+      if (isTail) tail = bar;
+      continue;
+    }
+    kept.push(bar);
+  }
+  points.splice(0, points.length, ...kept);
+  return tail;
 }
 
 function isFlatPrint(bar) {
@@ -207,6 +230,8 @@ function isFlatPrint(bar) {
  * print of the last price (flat, or with a high/low and stamped at 16:00 or a
  * 13:00 early close), and leaves the current session as its own weekly bar
  * stamped at the quote time instead of folding it into Monday's candle.
+ * The close print stays in the history after the next session arrives; those
+ * older prints are removed on the same rule as a trailing one.
  * Rows are chronological `[time, open, high, low, close, volume]`; close may be null.
  */
 export function normalizeYahooBars(rows, interval, regularMarketPrice) {
@@ -237,7 +262,7 @@ export function normalizeYahooBars(rows, interval, regularMarketPrice) {
     printPrice = points.pop().close;
   }
   if (points.length) {
-    const ranged = popSessionClosePrint(points, interval);
+    const ranged = stripSessionCloseQuotes(points, interval);
     if (printPrice == null && ranged?.close != null) printPrice = ranged.close;
   }
   if (!points.length) return [];
