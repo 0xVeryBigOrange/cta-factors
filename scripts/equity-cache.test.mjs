@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { acceptPublishedEquity, mergeEquityFile, normalizeYahooBars, publishedEquityUrl, usableSeries, yahooShouldRetry } from "./equity-cache.mjs";
+import { acceptPublishedEquity, mergeEquityFile, normalizeYahooBars, publishedEquityUrl, reconcileEquityVolumes, usableSeries, yahooShouldRetry } from "./equity-cache.mjs";
 
 const previous = {
   symbol: "SPY",
@@ -242,6 +242,73 @@ describe("yahoo close prints", () => {
     expect(normalizeYahooBars(rows, "1w", 999)).toEqual(rows);
     expect(normalizeYahooBars(summer, "1wk")).toEqual(summer);
     expect(normalizeYahooBars(normalizeYahooBars(rows, "1wk"), "1wk")).toEqual(rows);
+  });
+});
+
+describe("session volume", () => {
+  const at = (iso) => Date.parse(iso);
+  const bar = (iso, volume) => [at(iso), 10, 11, 9, 10.5, volume];
+
+  it("scales a closed session down to the daily volume and leaves price untouched", () => {
+    const intraday = [bar("2026-12-01T14:30:00Z", 20), bar("2026-12-01T20:55:00Z", 180)];
+    const daily = [bar("2026-12-01T14:30:00Z", 100)];
+    const now = at("2026-12-01T21:30:00Z");
+    const series = reconcileEquityVolumes({ "5m": intraday, "1d": daily, "1w": [bar("2026-11-30T05:00:00Z", 999)] }, now);
+    expect(series["5m"].map((row) => row[5])).toEqual([10, 90]);
+    expect(series["5m"][0].slice(0, 5)).toEqual(intraday[0].slice(0, 5));
+    expect(series["5m"][1].slice(0, 5)).toEqual(intraday[1].slice(0, 5));
+    expect(series["1d"]).toBe(daily);
+    expect(series["1w"]).toEqual([bar("2026-11-30T05:00:00Z", 999)]);
+    expect(reconcileEquityVolumes(series, now)["5m"]).toBe(series["5m"]);
+  });
+
+  it("does not scale the session that is still open, including in daylight time", () => {
+    const intraday = [bar("2026-06-15T13:30:00Z", 50), bar("2026-06-15T18:00:00Z", 250)];
+    const daily = [bar("2026-06-15T13:30:00Z", 100)];
+    const during = reconcileEquityVolumes({ "5m": intraday, "1d": daily }, at("2026-06-15T19:00:00Z"));
+    expect(during["5m"]).toBe(intraday);
+    const after = reconcileEquityVolumes({ "15m": intraday, "1d": daily }, at("2026-06-15T20:30:00Z"));
+    expect(after["15m"].reduce((sum, row) => sum + row[5], 0)).toBe(100);
+  });
+
+  it("scales an earlier closed day and leaves the open day", () => {
+    const monday = [bar("2026-11-30T14:30:00Z", 80), bar("2026-11-30T20:55:00Z", 320)];
+    const tuesday = [bar("2026-12-01T14:30:00Z", 40), bar("2026-12-01T16:00:00Z", 360)];
+    const series = reconcileEquityVolumes(
+      {
+        "30m": [...monday, ...tuesday],
+        "1d": [bar("2026-11-30T14:30:00Z", 100), bar("2026-12-01T14:30:00Z", 100)],
+      },
+      at("2026-12-01T17:00:00Z"),
+    );
+    expect(series["30m"].slice(0, 2).map((row) => row[5])).toEqual([20, 80]);
+    expect(series["30m"].slice(2).map((row) => row[5])).toEqual([40, 360]);
+  });
+
+  it("keeps a closed session that is only modestly above the daily volume", () => {
+    const intraday = [bar("2026-12-01T14:30:00Z", 40), bar("2026-12-01T20:55:00Z", 100)];
+    const series = { "1h": intraday, "1d": [bar("2026-12-01T14:30:00Z", 100)] };
+    expect(reconcileEquityVolumes(series, at("2026-12-01T22:00:00Z"))).toBe(series);
+  });
+
+  it("scales the early-close hour once 13:00 New York has passed", () => {
+    const intraday = [bar("2026-11-27T14:30:00Z", 30), bar("2026-11-27T18:00:00Z", 270)];
+    const during = reconcileEquityVolumes(
+      { "1h": intraday, "1d": [bar("2026-11-27T14:30:00Z", 100)] },
+      at("2026-11-27T17:30:00Z"),
+    );
+    expect(during["1h"]).toBe(intraday);
+    const after = reconcileEquityVolumes(
+      { "1h": intraday, "1d": [bar("2026-11-27T14:30:00Z", 100)] },
+      at("2026-11-27T18:30:00Z"),
+    );
+    expect(after["1h"].map((row) => row[5])).toEqual([10, 90]);
+  });
+
+  it("leaves intraday volume alone when that day has no daily bar", () => {
+    const intraday = [bar("2026-12-01T14:30:00Z", 50), bar("2026-12-01T20:55:00Z", 450)];
+    const series = { "5m": intraday, "1d": [bar("2026-11-30T14:30:00Z", 100)] };
+    expect(reconcileEquityVolumes(series, at("2026-12-01T22:00:00Z"))).toBe(series);
   });
 });
 

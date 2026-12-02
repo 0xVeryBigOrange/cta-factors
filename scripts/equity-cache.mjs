@@ -160,6 +160,19 @@ function dateKey(year, month, day) {
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
+/** Milliseconds to add to UTC to get America/New_York wall time. */
+function nyOffset(utcMs) {
+  const parts = nyParts(utcMs);
+  const asUtc = Date.UTC(parts.year, parts.month - 1, parts.day, Math.floor(parts.minutes / 60), parts.minutes % 60);
+  return asUtc - utcMs;
+}
+
+function nyCivilToUtc(year, month, day, minutes) {
+  const guess = Date.UTC(year, month - 1, day, Math.floor(minutes / 60), minutes % 60);
+  const first = guess - nyOffset(guess);
+  return guess - nyOffset(first);
+}
+
 /** Cash close in minutes from midnight, or null when the NYSE cash market is shut. */
 export function nyseCashCloseMinute(year, month, day) {
   const weekday = new Date(Date.UTC(year, month - 1, day, 12)).getUTCDay();
@@ -294,4 +307,92 @@ export function normalizeYahooBars(rows, interval, regularMarketPrice) {
     out.push([bar.time, bar.open, bar.high, bar.low, bar.close, bar.volume]);
   }
   return out;
+}
+
+/**
+ * Scale a finished session's intraday volume down to the official daily volume
+ * when the intraday bars sum to more than 1.5× that day.
+ * Yahoo sometimes prints a few tiny-range bars at 30–100× the neighboring
+ * volume. On 2026-12-01 the 5m/15m/30m/1h sums were 2×–10× the daily total
+ * (QQQ 9.6×, NVDA 5.6×, SPY 2.0×) while the daily print itself looked normal.
+ * Ordinary sessions in a 60-day sample of liquid names sit nearer 0.7–1.3×,
+ * so a completed day under 1.5× is left alone. The open session is not scaled:
+ * the daily total is still incomplete. Scaling keeps each bar's share of the
+ * session, so a volume-weighted price inside the day does not move.
+ */
+const SESSION_VOLUME_EXCESS = 1.5;
+const VOLUME_KEYS = ["5m", "15m", "30m", "1h"];
+
+function scaleClosedSessions(rows, dailyVolume, interval, now) {
+  const step = INTERVAL_MS[interval];
+  if (!step || !Array.isArray(rows) || rows.length === 0) return rows;
+  const groups = new Map();
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null) continue;
+    const parts = nyParts(time);
+    const key = dateKey(parts.year, parts.month, parts.day);
+    let group = groups.get(key);
+    if (!group) {
+      const closeMinute = nyseCashCloseMinute(parts.year, parts.month, parts.day);
+      group = {
+        indexes: [],
+        closeUtc: closeMinute == null ? null : nyCivilToUtc(parts.year, parts.month, parts.day, closeMinute),
+      };
+      groups.set(key, group);
+    }
+    group.indexes.push(index);
+  }
+  let next = null;
+  for (const [key, group] of groups) {
+    if (group.closeUtc == null || now < group.closeUtc) continue;
+    const official = dailyVolume.get(key);
+    if (official == null || !(official > 0)) continue;
+    let sum = 0;
+    for (const index of group.indexes) sum += Math.max(0, finiteNumber(rows[index][5]) ?? 0);
+    if (!(sum > official * SESSION_VOLUME_EXCESS)) continue;
+    const scale = official / sum;
+    if (!next) next = rows.slice();
+    for (const index of group.indexes) {
+      const row = next[index];
+      const volume = Math.max(0, finiteNumber(row[5]) ?? 0);
+      const scaled = Math.round(volume * scale);
+      if (scaled === row[5]) continue;
+      const copy = row.slice();
+      copy[5] = scaled;
+      next[index] = copy;
+    }
+  }
+  return next ?? rows;
+}
+
+/** Align 5m/15m/30m/1h volume with the daily total. Daily and weekly rows stay. */
+export function reconcileEquityVolumes(series, now = Date.now()) {
+  if (!series || typeof series !== "object") return series;
+  const daily = series["1d"];
+  if (!Array.isArray(daily) || daily.length === 0) return series;
+  const dailyVolume = new Map();
+  for (const row of daily) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    const volume = finiteNumber(row[5]);
+    if (time == null || volume == null || volume <= 0) continue;
+    const parts = nyParts(time);
+    dailyVolume.set(dateKey(parts.year, parts.month, parts.day), volume);
+  }
+  if (dailyVolume.size === 0) return series;
+  let changed = false;
+  const next = { ...series };
+  for (const key of VOLUME_KEYS) {
+    const rows = series[key];
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+    const fixed = scaleClosedSessions(rows, dailyVolume, key, now);
+    if (fixed !== rows) {
+      next[key] = fixed;
+      changed = true;
+    }
+  }
+  return changed ? next : series;
 }

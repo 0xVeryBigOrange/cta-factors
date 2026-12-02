@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { acceptPublishedEquity, mergeEquityFile, normalizeYahooBars, publishedEquityUrl, usableSeries, yahooShouldRetry } from "./equity-cache.mjs";
+import { acceptPublishedEquity, mergeEquityFile, normalizeYahooBars, publishedEquityUrl, reconcileEquityVolumes, usableSeries, yahooShouldRetry } from "./equity-cache.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const outDir = join(root, "public", "data", "equities");
@@ -171,6 +171,7 @@ await pool(symbols, 3, async (symbol) => {
     process.stderr.write(`${symbol} skipped, no bars\n`);
     return;
   }
+  published.series = reconcileEquityVolumes(published.series);
   await writeFile(join(outDir, `${symbol}.json`), JSON.stringify(published));
   writtenSymbols.push(symbol);
   ok += 1;

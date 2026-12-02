@@ -3,6 +3,7 @@ import type { Candle, Timeframe, WatchItem } from "../types";
 import { TIMEFRAMES } from "../types";
 import { BINANCE_INTERVAL, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
 import { fetchDerivatives } from "./derivatives";
+import { reconcileEquityVolumes } from "../../scripts/equity-cache.mjs";
 import { fetchYahooCandles, loadEquityFile, rowsToCandles, clearEquityFileCache, type EquityFile, type EquitySeriesKey } from "./equities";
 import { isAbort } from "./http";
 import { resampleUsCashSession } from "./resample";
@@ -350,14 +351,15 @@ class Engine {
 
   private applyFile(item: WatchItem, file: EquityFile): void {
     const updatedAt = Date.now();
+    const series = reconcileEquityVolumes(file.series);
     const next = { ...this.series };
     for (const tf of ["5m", "15m", "30m", "1h", "1d", "1w"] as const) {
-      const candles = rowsToCandles(file.series[tf], tf, file.price);
+      const candles = rowsToCandles(series[tf], tf, file.price);
       next[seriesKey(item, tf)] = candles.length
         ? { status: "ready", candles, source: "Yahoo Finance", updatedAt, asOf: candles.at(-1)?.time, cacheFetchedAt: cacheStamp(file, tf) }
         : { status: "empty", candles: [], source: "Yahoo Finance", updatedAt, final: true, error: "该周期没有数据" };
     }
-    const hourly = rowsToCandles(file.series["1h"], "1h", file.price);
+    const hourly = rowsToCandles(series["1h"], "1h", file.price);
     const fourHour = hourly.length ? resampleUsCashSession(hourly) : [];
     next[seriesKey(item, "4h")] = fourHour.length
       ? {
@@ -390,21 +392,32 @@ class Engine {
     const bundles = await Promise.all(keys.map(async (tf) => ({ tf, candles: await fetchYahooCandles(item.symbol, tf, signal) })));
     if (signal.aborted) return false;
     if (!bundles.some((bundle) => bundle.candles.length)) return false;
+    const raw = Object.fromEntries(
+      bundles.map((bundle) => [bundle.tf, bundle.candles.map((candle) => [candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume])]),
+    );
+    const fixed = reconcileEquityVolumes(raw);
+    const candlesOf = (tf: (typeof keys)[number]) => {
+      const original = bundles.find((bundle) => bundle.tf === tf)?.candles ?? [];
+      const rows = fixed[tf];
+      if (!rows || rows === raw[tf]) return original;
+      return original.map((candle, index) => (candle.volume === rows[index][5] ? candle : { ...candle, volume: rows[index][5] }));
+    };
     const updatedAt = Date.now();
     const next = { ...this.series };
     for (const bundle of bundles) {
-      next[seriesKey(item, bundle.tf)] = bundle.candles.length
+      const candles = candlesOf(bundle.tf);
+      next[seriesKey(item, bundle.tf)] = candles.length
         ? {
             status: "ready",
-            candles: bundle.candles,
+            candles,
             source: "Yahoo Finance",
             updatedAt,
-            asOf: bundle.candles.at(-1)?.time,
+            asOf: candles.at(-1)?.time,
             cacheFetchedAt: updatedAt,
           }
         : { status: "empty", candles: [], final: true, error: "该周期没有数据", updatedAt };
     }
-    const hourly = bundles.find((bundle) => bundle.tf === "1h")?.candles ?? [];
+    const hourly = candlesOf("1h");
     const fourHour = hourly.length ? resampleUsCashSession(hourly) : [];
     next[seriesKey(item, "4h")] = fourHour.length
       ? { status: "ready", candles: fourHour, source: "Yahoo Finance · 纽约时段聚合", updatedAt, asOf: fourHour.at(-1)?.time, cacheFetchedAt: updatedAt }
