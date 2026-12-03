@@ -102,16 +102,62 @@ function finite(value: number | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
+function pad(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+/** America/New_York calendar date for an instant, `YYYY-MM-DD`. */
+export function nyDateKey(utcMs: number): string {
+  const parts = nyParts(utcMs);
+  return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`;
+}
+
+/** 09:30 America/New_York on a civil date, as UTC ms. */
+export function nySessionOpenUtc(year: number, month: number, day: number): number {
+  return nyCivilToUtc(year, month, day, OPEN_MINUTE);
+}
+
+/** Cash close on a civil date, or null when the NYSE is shut that day. */
+export function nyCashCloseUtc(year: number, month: number, day: number): number | null {
+  const closeMinute = nyseCashCloseMinute(year, month, day);
+  if (closeMinute == null) return null;
+  return nyCivilToUtc(year, month, day, closeMinute);
+}
+
+/** Monday 00:00 America/New_York of the week that contains this civil date. */
+export function nyWeekOpenUtc(year: number, month: number, day: number): number {
+  const noon = Date.UTC(year, month - 1, day, 12);
+  const weekday = new Date(noon).getUTCDay();
+  const back = weekday === 0 ? 6 : weekday - 1;
+  const monday = new Date(noon - back * 24 * 60 * 60 * 1000);
+  return nyCivilToUtc(monday.getUTCFullYear(), monday.getUTCMonth() + 1, monday.getUTCDate(), 0);
+}
+
+/** Monday 00:00 America/New_York of the week that contains this instant. */
+export function nyWeekOpenFromInstant(utcMs: number): number {
+  const parts = nyParts(utcMs);
+  return nyWeekOpenUtc(parts.year, parts.month, parts.day);
+}
+
+function dailyCoversSession(latestDailyBar: number | undefined, now: number, sessionOpen: boolean): boolean {
+  if (!finite(latestDailyBar)) return false;
+  if (sessionOpen) return nyDateKey(latestDailyBar) === nyDateKey(now);
+  return nyDateKey(latestDailyBar) >= nyDateKey(lastRegularClose(now));
+}
+
 /**
  * Decide whether a published Yahoo equity cache is too old to treat as current.
  * The cash session is 09:30–16:00 America/New_York on weekdays, except published
  * full holidays (no session) and 13:00 early closes. `fetchedAt` should be the
- * oldest series in the file.
+ * oldest series in the file. `latestDailyBar` is the last daily candle. When that
+ * bar already falls on the current session, the warning talks about intraday
+ * only, because the daily bar may have been filled in the browser.
  */
 export function equityCacheFreshness(
   fetchedAt: number,
   now = Date.now(),
   latestIntradayBar?: number,
+  latestDailyBar?: number,
 ): { stale: boolean; ageMs: number; message: string | null } {
   if (!finite(fetchedAt)) return { stale: false, ageMs: Number.NaN, message: null };
   const ageMs = Math.max(0, now - fetchedAt);
@@ -121,18 +167,23 @@ export function equityCacheFreshness(
   const openUtc = nyCivilToUtc(parts.year, parts.month, parts.day, OPEN_MINUTE);
   const barsBeforeOpen = finite(latestIntradayBar) && latestIntradayBar < openUtc;
   const age = formatCacheAge(ageMs);
+  const covered = dailyCoversSession(latestDailyBar, now, sessionOpen);
   if (sessionOpen && barsBeforeOpen && (parts.minutes - OPEN_MINUTE >= 45 || ageMs > EQUITY_OPEN_STALE_MS)) {
     return {
       stale: true,
       ageMs,
-      message: `美股盘中 K 线仍停在上一交易日（缓存已 ${age}），今天的走势还没写进因子。报价可以更新。`,
+      message: covered
+        ? `美股盘中 K 线仍停在上一交易日（缓存已 ${age}）。日线已含今天，短周期因子还按旧缓存。报价可以更新。`
+        : `美股盘中 K 线仍停在上一交易日（缓存已 ${age}），今天的走势还没写进因子。报价可以更新。`,
     };
   }
   if (sessionOpen && ageMs > EQUITY_OPEN_STALE_MS) {
     return {
       stale: true,
       ageMs,
-      message: `美股 K 线缓存已 ${age}，盘中因子可能滞后。报价可以更新，因子仍按这份缓存计算。`,
+      message: covered
+        ? `美股 K 线缓存已 ${age}，短周期因子可能滞后。日线已是今天的。报价可以更新。`
+        : `美股 K 线缓存已 ${age}，盘中因子可能滞后。报价可以更新，因子仍按这份缓存计算。`,
     };
   }
   const close = lastRegularClose(now);
@@ -140,7 +191,9 @@ export function equityCacheFreshness(
     return {
       stale: true,
       ageMs,
-      message: `美股 K 线缓存早于最近一次收盘（已 ${age}），收盘段还没写进因子。报价可以更新。`,
+      message: covered
+        ? `盘中 K 线仍早于最近收盘（已 ${age}）。日线已补到这个交易日，5分到4小时还按旧缓存。报价可以更新。`
+        : `美股 K 线缓存早于最近一次收盘（已 ${age}），收盘段还没写进因子。报价可以更新。`,
     };
   }
   return { stale: false, ageMs, message: null };
@@ -154,10 +207,15 @@ export function yahooCacheStatus(entries: YahooSnap[], now = Date.now()): CacheF
   const fetchedAt = Math.min(...times);
   const newest = Math.max(...times);
   let latestIntradayBar: number | undefined;
+  let latestDailyBar: number | undefined;
   for (const entry of yahoo) {
-    if (!INTRADAY.has(entry.timeframe) || !finite(entry.latestBar)) continue;
+    if (!finite(entry.latestBar)) continue;
+    if (entry.timeframe === "1d") {
+      latestDailyBar = latestDailyBar == null ? entry.latestBar : Math.max(latestDailyBar, entry.latestBar);
+    }
+    if (!INTRADAY.has(entry.timeframe)) continue;
     latestIntradayBar = latestIntradayBar == null ? entry.latestBar : Math.max(latestIntradayBar, entry.latestBar);
   }
-  const freshness = equityCacheFreshness(fetchedAt, now, latestIntradayBar);
+  const freshness = equityCacheFreshness(fetchedAt, now, latestIntradayBar, latestDailyBar);
   return { ...freshness, fetchedAt, mixed: newest - fetchedAt > 15 * 60 * 1000 };
 }

@@ -154,4 +154,41 @@ describe("yahoo cache status", () => {
   it("returns null when the symbol is not served from the Yahoo cache", () => {
     expect(yahooCacheStatus([{ timeframe: "1d", source: "腾讯行情", cacheFetchedAt: 1, latestBar: 1 }])).toBeNull();
   });
+
+  it("keeps the intraday warning after the daily bar was filled forward", () => {
+    const now = Date.parse("2026-12-03T01:14:00Z");
+    const status = yahooCacheStatus(
+      [
+        {
+          timeframe: "5m",
+          source: "Yahoo Finance",
+          cacheFetchedAt: Date.parse("2026-12-02T04:27:30Z"),
+          latestBar: Date.parse("2026-12-01T20:55:00Z"),
+        },
+        {
+          timeframe: "1d",
+          source: "Yahoo Finance · 腾讯补齐",
+          cacheFetchedAt: now - 1000,
+          latestBar: Date.parse("2026-12-02T14:30:00Z"),
+        },
+      ],
+      now,
+    );
+    expect(status?.stale).toBe(true);
+    expect(status?.mixed).toBe(true);
+    expect(status?.message).toContain("日线已补到");
+    expect(status?.fetchedAt).toBe(Date.parse("2026-12-02T04:27:30Z"));
+  });
+
+  it("says the daily bar already includes today when intraday is still yesterday", () => {
+    const now = Date.parse("2026-11-23T15:15:00Z");
+    const status = equityCacheFreshness(
+      Date.parse("2026-11-23T14:40:00Z"),
+      now,
+      Date.parse("2026-11-20T20:55:00Z"),
+      Date.parse("2026-11-23T14:30:00Z"),
+    );
+    expect(status.stale).toBe(true);
+    expect(status.message).toContain("日线已含今天");
+  });
 });

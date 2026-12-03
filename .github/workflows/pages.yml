@@ -12,6 +12,8 @@ on:
     # previous every-two-hours cron produced about 3 runs/day (2026-11-22 to
     # 2026-11-24). Hourly schedules in that sample still landed near 8/day,
     # under the roughly 10/day plateau seen even for every-5-minutes crons.
+    # A dropped run leaves intraday bars on the previous publish. The page
+    # appends missing daily sessions from Tencent, which does not need a secret.
     - cron: "17 * * * *"
   workflow_dispatch:
 

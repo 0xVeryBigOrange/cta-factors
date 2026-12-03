@@ -1,6 +1,6 @@
 import type { EngineSnapshot } from "../data/engine";
 import { seriesKey } from "../data/engine";
-import type { Market, Timeframe, WatchItem } from "../types";
+import { TIMEFRAMES, type Market, type Timeframe, type WatchItem } from "../types";
 import type { Derivatives, FactorContext, PeerReturn } from "./catalog";
 
 function windowReturn(closes: number[], lookback: number): number | null {
@@ -28,6 +28,17 @@ export function buildPeers(
       const closes = snap.candles.map((candle) => candle.close);
       return { symbol: item.symbol, ret20: windowReturn(closes, 20), ret60: windowReturn(closes, 60) };
     });
+}
+
+/** One peer list per timeframe. Callers reuse the arrays instead of rebuilding them per symbol. */
+export function buildPeerMap(
+  snapshot: EngineSnapshot,
+  items: WatchItem[],
+  market: Market,
+): Partial<Record<Timeframe, PeerReturn[]>> {
+  const map: Partial<Record<Timeframe, PeerReturn[]>> = {};
+  for (const tf of TIMEFRAMES) map[tf.id] = buildPeers(snapshot, items, tf.id, market);
+  return map;
 }
 
 export function factorContext(

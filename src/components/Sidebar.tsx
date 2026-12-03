@@ -37,6 +37,13 @@ export function Sidebar(props: Props) {
   const [query, setQuery] = useState("");
   const phone = usePhone();
   const suggestions = useMemo(() => searchSymbols(query), [query]);
+  const dailyPeers = useMemo(
+    () => ({
+      crypto: buildPeers(props.snapshot, props.items, "1d", "crypto"),
+      stock: buildPeers(props.snapshot, props.items, "1d", "stock"),
+    }),
+    [props.snapshot, props.items],
+  );
   const symbol = query.trim().toUpperCase();
   const visible = props.items.filter((item) => props.market === "all" || item.market === props.market);
   const rows = visible.map((item) => {
@@ -47,12 +54,7 @@ export function Sidebar(props: Props) {
       daily?.status === "ready"
         ? evaluateAggregate(
             daily.candles,
-            factorContext(
-              item,
-              "1d",
-              deriv?.status === "ready" ? deriv : null,
-              buildPeers(props.snapshot, props.items, "1d", item.market),
-            ),
+            factorContext(item, "1d", deriv?.status === "ready" ? deriv : null, dailyPeers[item.market]),
             item.market,
           )
         : null;

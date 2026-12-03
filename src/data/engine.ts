@@ -8,6 +8,7 @@ import { fetchYahooCandles, loadEquityFile, rowsToCandles, clearEquityFileCache,
 import { isAbort } from "./http";
 import { resampleUsCashSession } from "./resample";
 import { displayName, tencentPreset } from "./symbols";
+import { PATCHED_EQUITY_SOURCE, appendMissingSessions } from "./equity-extend";
 import { fetchTencentKlines, fetchTencentQuotes, resolveTencentCode } from "./tencent";
 
 const TTL: Record<Timeframe, number> = {
@@ -322,6 +323,12 @@ class Engine {
       if (signal.aborted || !this.hasItem(item)) return;
       if (file && hasBars(file)) {
         this.applyFile(item, file);
+        const appliedAt = this.series[seriesKey(item, "1d")]?.updatedAt;
+        void this.extendStockDaily(item, signal).then((applied) => {
+          if (applied || !this.hasItem(item)) return;
+          if (this.series[seriesKey(item, "1d")]?.updatedAt !== appliedAt) return;
+          this.stockLoadedAt.set(symbol, Date.now() - 8 * 60_000);
+        });
       } else if (import.meta.env.DEV) {
         let yahoo = false;
         try {
@@ -385,6 +392,87 @@ class Engine {
       };
     }
     this.commit();
+  }
+
+  /**
+   * The published Yahoo file can miss a session when GitHub drops the hourly
+   * schedule. Tencent's daily bars are readable from the browser, so a missing
+   * or still-partial cash session is filled from there. Intraday bars stay on
+   * the published cache.
+   */
+  private async extendStockDaily(item: WatchItem, signal: AbortSignal): Promise<boolean> {
+    const dailyKey = seriesKey(item, "1d");
+    const weekKey = seriesKey(item, "1w");
+    const before = this.series[dailyKey];
+    if (before?.status !== "ready" || !before.source?.includes("Yahoo Finance") || !before.candles.length) return true;
+    if (before.source.includes("腾讯补齐")) return true;
+    try {
+      const preset = tencentPreset(item.symbol);
+      const code = preset ?? (await resolveTencentCode(item.symbol, undefined, signal));
+      if (signal.aborted || !this.hasItem(item)) return true;
+      if (!code) return true;
+      const days = await fetchTencentKlines(code, "day", 80, signal);
+      if (signal.aborted || !this.hasItem(item)) return true;
+      const current = this.series[dailyKey];
+      if (
+        !current ||
+        current.status !== "ready" ||
+        current.cacheFetchedAt !== before.cacheFetchedAt ||
+        current.updatedAt !== before.updatedAt
+      ) {
+        return true;
+      }
+      const weeklySnap = this.series[weekKey];
+      const patched = appendMissingSessions(
+        current.candles,
+        weeklySnap?.status === "ready" ? weeklySnap.candles : [],
+        days,
+        Date.now(),
+      );
+      if (!patched.added.length) return true;
+      const updatedAt = Date.now();
+      const last = patched.daily[patched.daily.length - 1];
+      this.series = {
+        ...this.series,
+        [dailyKey]: {
+          ...current,
+          candles: patched.daily,
+          source: PATCHED_EQUITY_SOURCE,
+          updatedAt,
+          asOf: last?.time,
+          cacheFetchedAt: updatedAt,
+        },
+        [weekKey]: {
+          status: "ready",
+          candles: patched.weekly,
+          source: PATCHED_EQUITY_SOURCE,
+          updatedAt,
+          asOf: patched.weekly.at(-1)?.time,
+          cacheFetchedAt: updatedAt,
+        },
+      };
+      const quoteKey = itemKey(item);
+      const quote = this.quotes[quoteKey];
+      const cacheStamp = before.cacheFetchedAt ?? 0;
+      if (last && quote && (quote.updatedAt ?? 0) <= cacheStamp + 1_000) {
+        const prev = patched.daily.length > 1 ? patched.daily[patched.daily.length - 2] : undefined;
+        this.quotes = {
+          ...this.quotes,
+          [quoteKey]: {
+            ...quote,
+            price: last.close,
+            changePercent: prev && prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : quote.changePercent,
+            source: "腾讯行情",
+            updatedAt,
+          },
+        };
+      }
+      this.commit();
+      return true;
+    } catch (error) {
+      if (isAbort(error)) return true;
+      return false;
+    }
   }
 
   private async loadDevYahoo(item: WatchItem, signal: AbortSignal): Promise<boolean> {
