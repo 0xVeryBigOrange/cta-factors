@@ -144,6 +144,7 @@ main { padding: 16px 18px 28px; min-width: 0; }
 .pill.live { color: var(--long-text); border-color: #1f8f5f; }
 .pill.warn { color: var(--gold); border-color: rgba(228, 184, 106, 0.75); background: rgba(228, 184, 106, 0.1); }
 .cache-note { flex-basis: 100%; color: var(--gold); }
+.overview .cache-note { display: block; margin: 0 0 10px; }
 .ghost { justify-self: end; }
 .tabs { display: flex; gap: 8px; align-items: center; margin: 14px 0; flex-wrap: wrap; }
 .tabs button { white-space: nowrap; }

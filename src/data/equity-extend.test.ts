@@ -1,0 +1,123 @@
+import { describe, expect, it } from "vitest";
+import type { Candle } from "../types";
+import { appendMissingSessions } from "./equity-extend";
+
+function bar(time: string, open: number, high: number, low: number, close: number, volume: number): Candle {
+  return { time: Date.parse(time), open, high, low, close, volume };
+}
+
+const daily = [
+  bar("2026-11-30T14:30:00Z", 359.05, 359.44, 352.11, 354, 62_214_900),
+  bar("2026-12-01T14:30:00Z", 350.99, 351.72, 348.45, 351.19, 38_396_200),
+];
+
+const weekly = [bar("2026-11-30T05:00:00Z", 359.05, 359.44, 348.45, 351.19, 139_042_277)];
+
+function tencent(date: string, open: number, high: number, low: number, close: number, volume: number): Candle {
+  return bar(`${date}T00:00:00Z`, open, high, low, close, volume);
+}
+
+const overlap = [
+  tencent("2026-11-30", 359.05, 359.44, 352.11, 354, 62_214_900),
+  tencent("2026-12-01", 350.99, 351.72, 348.45, 351.19, 38_480_745),
+];
+
+const dec2 = tencent("2026-12-02", 352.07, 352.31, 349.46, 350.95, 30_797_279);
+
+describe("append missing equity sessions", () => {
+  it("appends a closed session the Yahoo cache missed and folds it into the week", () => {
+    const patched = appendMissingSessions(daily, weekly, [...overlap, dec2], Date.parse("2026-12-03T01:14:00Z"));
+    expect(patched.added).toEqual(["2026-12-02"]);
+    expect(patched.daily).toHaveLength(3);
+    expect(patched.daily[2].time).toBe(Date.parse("2026-12-02T14:30:00Z"));
+    expect(patched.daily[2].close).toBeCloseTo(350.95);
+    expect(patched.weekly).toHaveLength(1);
+    expect(patched.weekly[0].time).toBe(Date.parse("2026-11-30T05:00:00Z"));
+    expect(patched.weekly[0].close).toBeCloseTo(350.95);
+    expect(patched.weekly[0].high).toBeCloseTo(359.44);
+    expect(patched.weekly[0].low).toBeCloseTo(348.45);
+    expect(patched.weekly[0].volume).toBe(139_042_277 + 30_797_279);
+    expect(daily[1].close).toBeCloseTo(351.19);
+    expect(weekly[0].close).toBeCloseTo(351.19);
+  });
+
+  it("does not append a session that has not opened", () => {
+    const patched = appendMissingSessions(daily, weekly, [...overlap, dec2], Date.parse("2026-12-02T14:00:00Z"));
+    expect(patched.added).toEqual([]);
+    expect(patched.daily).toHaveLength(2);
+  });
+
+  it("appends today's bar once the cash session is open", () => {
+    const patched = appendMissingSessions(daily, weekly, [...overlap, dec2], Date.parse("2026-12-02T15:00:00Z"));
+    expect(patched.added).toEqual(["2026-12-02"]);
+    expect(patched.daily[2].time).toBe(Date.parse("2026-12-02T14:30:00Z"));
+  });
+
+  it("refuses the whole patch when the overlap close is on a different adjustment", () => {
+    const drifted = tencent("2026-11-30", 359.05, 359.44, 352.11, 354 * 1.016, 62_214_900);
+    const patched = appendMissingSessions(daily, weekly, [drifted, overlap[1], dec2], Date.parse("2026-12-03T01:14:00Z"));
+    expect(patched.added).toEqual([]);
+  });
+
+  it("accepts a 1.4% overlap gap and still appends the later session", () => {
+    const close = 354 * 1.014;
+    const drifted = tencent("2026-11-30", 359.05, 370, 352.11, close, 62_214_900);
+    const patched = appendMissingSessions(daily, weekly, [drifted, overlap[1], dec2], Date.parse("2026-12-03T01:14:00Z"));
+    expect(patched.added).toEqual(["2026-12-02"]);
+  });
+
+  it("replaces a last bar that still has the intraday close after the session ended", () => {
+    const partial = [
+      daily[0],
+      bar("2026-12-01T14:30:00Z", 350.99, 353.4, 350.2, 353, 20_000_000),
+    ];
+    const patched = appendMissingSessions(partial, weekly, overlap, Date.parse("2026-12-02T04:00:00Z"));
+    expect(patched.added).toEqual(["2026-12-01"]);
+    expect(patched.daily[1].time).toBe(Date.parse("2026-12-01T14:30:00Z"));
+    expect(patched.daily[1].close).toBeCloseTo(351.19);
+    expect(patched.daily[1].high).toBeCloseTo(351.72);
+    expect(patched.weekly[0].close).toBeCloseTo(351.19);
+    expect(patched.weekly[0].volume).toBe(139_042_277 + (38_480_745 - 20_000_000));
+  });
+
+  it("builds a new week from every daily bar in that week", () => {
+    const history = [
+      bar("2026-12-04T14:30:00Z", 350, 352, 349, 351, 10),
+      bar("2026-12-07T14:30:00Z", 351, 353, 350, 352, 11),
+      bar("2026-12-08T14:30:00Z", 352, 354, 351, 353, 12),
+    ];
+    const priorWeek = [bar("2026-11-30T05:00:00Z", 350, 352, 349, 351, 10)];
+    const additions = [
+      tencent("2026-12-04", 350, 352, 349, 351, 10),
+      tencent("2026-12-07", 351, 353, 350, 352, 11),
+      tencent("2026-12-08", 352, 354, 351, 353, 12),
+      tencent("2026-12-09", 353, 356, 352, 355, 13),
+    ];
+    const patched = appendMissingSessions(history, priorWeek, additions, Date.parse("2026-12-10T02:00:00Z"));
+    expect(patched.added).toEqual(["2026-12-09"]);
+    expect(patched.weekly.map((item) => item.time)).toEqual([
+      Date.parse("2026-11-30T05:00:00Z"),
+      Date.parse("2026-12-07T05:00:00Z"),
+    ]);
+    const week = patched.weekly[1];
+    expect(week.open).toBeCloseTo(351);
+    expect(week.high).toBeCloseTo(356);
+    expect(week.low).toBeCloseTo(350);
+    expect(week.close).toBeCloseTo(355);
+    expect(week.volume).toBe(11 + 12 + 13);
+  });
+
+  it("does not append a holiday that Tencent happens to print", () => {
+    const christmasEve = [
+      bar("2026-12-23T14:30:00Z", 100, 101, 99, 100, 10),
+      bar("2026-12-24T14:30:00Z", 100, 102, 99, 101, 8),
+    ];
+    const additions = [
+      tencent("2026-12-23", 100, 101, 99, 100, 10),
+      tencent("2026-12-24", 100, 102, 99, 101, 8),
+      tencent("2026-12-25", 101, 103, 100, 102, 1),
+    ];
+    const patched = appendMissingSessions(christmasEve, [], additions, Date.parse("2026-12-26T18:00:00Z"));
+    expect(patched.added).toEqual([]);
+  });
+});

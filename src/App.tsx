@@ -26,8 +26,8 @@ function describeSources(sources: string[]): string {
   };
   for (const source of sources) {
     if (source.includes("Yahoo")) add("Yahoo Finance");
-    else if (source.includes("腾讯")) add("腾讯行情");
-    else add(source.split(" · ")[0]);
+    if (source.includes("腾讯")) add("腾讯行情");
+    if (!source.includes("Yahoo") && !source.includes("腾讯")) add(source.split(" · ")[0]);
     if (source.includes("聚合")) add("4小时按纽约时段聚合");
   }
   return labels.join(" · ");
@@ -281,7 +281,7 @@ export function App() {
         <p>
           加密 K 线优先使用 Binance 公共行情（data-api.binance.vision，支持浏览器跨域），失败时依次尝试 OKX、Gate.io、Bitget、Kraken、Coinbase、CoinGecko。
           实时推送使用 Binance 公共 WebSocket。衍生品（资金费率、持仓量、多空比、基差）来自 Gate.io，失败时用 Bitget。
-          美股默认股票池在构建时由 GitHub Actions 从 Yahoo Finance 图表接口拉取并写入静态 JSON；浏览器里用腾讯行情补充报价，以及没有缓存的代码的日线 / 周线。
+          美股默认股票池在构建时由 GitHub Actions 从 Yahoo Finance 图表接口拉取并写入静态 JSON；浏览器里用腾讯行情补充报价，并在缓存缺了交易日时补上日线、并进当周。没有缓存的代码只有日线 / 周线。
         </p>
         <p>
           作者 / 关注 X：

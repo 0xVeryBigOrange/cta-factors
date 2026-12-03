@@ -4,8 +4,9 @@ import { TIMEFRAMES } from "../types";
 import type { EngineSnapshot } from "../data/engine";
 import { itemKey } from "../data/engine";
 import { displayName } from "../data/symbols";
+import { yahooCacheStatus } from "../data/freshness";
 import { evaluateAggregate } from "../factors/evaluate";
-import { buildPeers, factorContext } from "../factors/peers";
+import { buildPeerMap, factorContext } from "../factors/peers";
 import { formatProbability, probabilityTone } from "../lib/format";
 
 type Props = {
@@ -23,19 +24,47 @@ export function OverviewView(props: Props) {
   const [sortKey, setSortKey] = useState<Timeframe | "symbol">("1d");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
 
+  const peers = useMemo(
+    () => ({
+      crypto: props.market === "stock" ? {} : buildPeerMap(props.snapshot, props.items, "crypto"),
+      stock: props.market === "crypto" ? {} : buildPeerMap(props.snapshot, props.items, "stock"),
+    }),
+    [props.items, props.market, props.snapshot],
+  );
+  const staleNote = useMemo(() => {
+    if (props.market === "crypto") return null;
+    for (const item of props.items) {
+      if (item.market !== "stock") continue;
+      const status = yahooCacheStatus(
+        TIMEFRAMES.map((tf) => {
+          const snap = props.snapshot.series[`${item.market}:${item.symbol}:${tf.id}`];
+          return {
+            timeframe: tf.id,
+            source: snap?.source,
+            cacheFetchedAt: snap?.cacheFetchedAt,
+            latestBar: snap?.candles.at(-1)?.time,
+          };
+        }),
+      );
+      if (status?.message) return status.message;
+    }
+    return null;
+  }, [props.items, props.market, props.snapshot]);
+
   const rows = useMemo(() => {
     return props.items
       .filter((item) => props.market === "all" || item.market === props.market)
       .map((item) => {
         const deriv = item.market === "crypto" ? props.snapshot.deriv[`crypto:${item.symbol}`] : undefined;
         const derivatives = deriv?.status === "ready" ? deriv : null;
+        const peerMap = peers[item.market];
         const probs = Object.fromEntries(
           TIMEFRAMES.map((tf) => {
             const snap = props.snapshot.series[`${item.market}:${item.symbol}:${tf.id}`];
             if (snap?.status !== "ready") return [tf.id, null];
             const aggregate = evaluateAggregate(
               snap.candles,
-              factorContext(item, tf.id, derivatives, buildPeers(props.snapshot, props.items, tf.id, item.market)),
+              factorContext(item, tf.id, derivatives, peerMap[tf.id] ?? []),
               item.market,
             );
             return [tf.id, aggregate.insufficient ? null : aggregate.probability];
@@ -43,7 +72,7 @@ export function OverviewView(props: Props) {
         ) as Record<Timeframe, number | null>;
         return { item, probs };
       });
-  }, [props.items, props.market, props.snapshot]);
+  }, [props.items, props.market, props.snapshot, peers]);
 
   const filtered = rows.filter((row) => {
     const value = row.probs[biasTf];
@@ -77,6 +106,11 @@ export function OverviewView(props: Props) {
 
   return (
     <div className="overview">
+      {staleNote && (
+        <p className="cache-note" role="status">
+          {staleNote}
+        </p>
+      )}
       <div className="overview-tools">
         <label>
           筛选周期
