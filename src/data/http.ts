@@ -46,12 +46,28 @@ export const gates = {
 /** Browser calls give up and try the next source after this long. */
 export const REQUEST_TIMEOUT_MS = 12_000;
 
+/**
+ * Returned when `beforeFetch` declines the call. Not a source failure: the
+ * caller already decided this host should be skipped, usually because an
+ * earlier response cooled it.
+ */
+export const SKIPPED_STATUS = 499;
+
 type FetchOptions = {
   source: string;
   gate: RequestGate;
   signal?: AbortSignal;
   headers?: Record<string, string>;
   timeoutMs?: number;
+  /**
+   * Extra attempts after a 429 or 418. The default is one. Zero means a rate
+   * limit fails the call immediately, without the backoff sleep.
+   */
+  rateLimitRetries?: number;
+  /** Checked once this call reaches the gate. Return false to skip the network. */
+  beforeFetch?: () => boolean;
+  /** Called synchronously when this call is about to fail because the source is down. */
+  onUnavailable?: () => void;
 };
 
 type Deadline = {
@@ -105,11 +121,21 @@ export function sourceIsDown(error: unknown): boolean {
 }
 
 export async function fetchJson(url: string, options: FetchOptions): Promise<unknown> {
+  const giveUp = (error: Error): never => {
+    if (sourceIsDown(error)) options.onUnavailable?.();
+    throw error;
+  };
   return options.gate.run(async () => {
+    if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (options.beforeFetch && !options.beforeFetch()) {
+      throw new HttpError(`${options.source} 已冷却`, SKIPPED_STATUS, options.source);
+    }
+    const attempts = Math.max(1, (options.rateLimitRetries ?? 1) + 1);
     let last: Error | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const deadline = requestDeadline(options.signal, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+      const lastAttempt = attempt + 1 >= attempts;
       try {
         const response = await fetch(url, {
           signal: deadline.signal,
@@ -117,10 +143,11 @@ export async function fetchJson(url: string, options: FetchOptions): Promise<unk
         });
         if (response.status === 429 || response.status === 418) {
           last = new HttpError(`${options.source} 频率限制`, response.status, options.source);
+          if (lastAttempt) break;
           await sleep(800 * (attempt + 1));
           continue;
         }
-        if (!response.ok) throw new HttpError(`${options.source} ${response.status}`, response.status, options.source);
+        if (!response.ok) giveUp(new HttpError(`${options.source} ${response.status}`, response.status, options.source));
         return await response.json();
       } catch (error) {
         if (options.signal?.aborted) throw asAbort(error);
@@ -131,12 +158,13 @@ export async function fetchJson(url: string, options: FetchOptions): Promise<unk
         if (error instanceof HttpError && error.status !== 429 && error.status !== 418) throw error;
         if (isAbort(error)) throw error;
         last = error instanceof Error ? error : new Error(String(error));
+        if (lastAttempt) break;
         await sleep(250);
       } finally {
         deadline.dispose();
       }
     }
-    throw last ?? new HttpError(`${options.source} 请求失败`, 0, options.source);
+    giveUp(last ?? new HttpError(`${options.source} 请求失败`, 0, options.source));
   });
 }
 

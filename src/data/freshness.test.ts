@@ -180,6 +180,18 @@ describe("yahoo cache status", () => {
     expect(status?.fetchedAt).toBe(Date.parse("2026-12-02T04:27:30Z"));
   });
 
+  it("warns when the published cache missed the latest close, including a daily bar filled in later", () => {
+    const fetchedAt = Date.parse("2026-12-03T05:00:00Z");
+    const now = Date.parse("2026-12-04T01:15:00Z");
+    const missed = equityCacheFreshness(fetchedAt, now);
+    expect(missed.stale).toBe(true);
+    expect(missed.message).toContain("早于最近一次收盘");
+    const filled = equityCacheFreshness(fetchedAt, now, Date.parse("2026-12-02T20:55:00Z"), Date.parse("2026-12-03T14:30:00Z"));
+    expect(filled.stale).toBe(true);
+    expect(filled.message).toContain("日线已补到");
+    expect(filled.message).not.toContain("因子仍按这份缓存计算");
+  });
+
   it("says the daily bar already includes today when intraday is still yesterday", () => {
     const now = Date.parse("2026-11-23T15:15:00Z");
     const status = equityCacheFreshness(

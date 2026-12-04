@@ -285,7 +285,7 @@ class Engine {
           [key]: {
             price: quote.price,
             changePercent: quote.changePercent,
-            source: "Binance",
+            source: quote.source,
             updatedAt: Date.now(),
             name: displayName("crypto", symbol),
           },
