@@ -9,7 +9,8 @@ vi.mock("./http", async () => {
   };
 });
 
-import { clearCryptoCooldown, coinGeckoDailyCandles, fetchCryptoCandles } from "./crypto";
+import { clearCryptoCooldown, coinGeckoDailyCandles, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
+import { HttpError } from "./http";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -80,6 +81,113 @@ describe("crypto source fallback", () => {
     });
     await expect(fetchCryptoCandles("SOL", "1h", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
     expect(seen.some((url) => url.includes("okx.com"))).toBe(false);
+  });
+
+  it("treats a Binance 451 as down and keeps the next long series", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({ msg: "restricted" }, 451));
+      if (href.includes("okx.com")) return Promise.resolve(json({ code: "0", data: hourly(240) }));
+      return Promise.resolve(json([]));
+    });
+    const started = Date.now();
+    const bundle = await fetchCryptoCandles("BTC", "1h");
+    expect(bundle.source).toBe("OKX");
+    expect(bundle.candles).toHaveLength(240);
+    expect(seen.filter((url) => url.includes("binance"))).toHaveLength(1);
+    expect(seen.some((url) => url.includes("coingecko"))).toBe(false);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("does not send a queued request after Binance has already returned 451", async () => {
+    let binanceCalls = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance")) {
+        binanceCalls += 1;
+        return Promise.resolve(json({}, 451));
+      }
+      if (href.includes("okx.com")) return Promise.resolve(json({ code: "0", data: hourly(240) }));
+      return Promise.resolve(json([]));
+    });
+    const [first, second] = await Promise.all([fetchCryptoCandles("BTC", "1h"), fetchCryptoCandles("ETH", "1h")]);
+    expect(first.source).toBe("OKX");
+    expect(second.source).toBe("OKX");
+    expect(binanceCalls).toBe(1);
+  });
+
+  it("does not ask CoinGecko again after one 429", async () => {
+    let geckoCalls = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("coingecko")) {
+        geckoCalls += 1;
+        return Promise.resolve(json({ status: { error_code: 429 } }, 429));
+      }
+      return Promise.resolve(json({}, 451));
+    });
+    const error = await fetchCryptoCandles("BTC", "1d").then(
+      () => null,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(HttpError);
+    expect(geckoCalls).toBe(1);
+  });
+});
+
+describe("crypto quote fallback", () => {
+  it("reads the 24h move from OKX when Binance is geo-blocked", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("okx.com")) {
+        return Promise.resolve(json({ code: "0", data: [{ last: "105", open24h: "100" }] }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const quote = await fetchCryptoQuote("BTC");
+    expect(quote?.source).toBe("OKX");
+    expect(quote?.price).toBe(105);
+    expect(quote?.changePercent).toBeCloseTo(5);
+    expect(seen.some((url) => url.includes("gateio"))).toBe(false);
+  });
+
+  it("uses Gate after both Binance and OKX are down", async () => {
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance") || href.includes("okx.com")) return Promise.resolve(json({}, 451));
+      if (href.includes("gateio")) return Promise.resolve(json([{ last: "20", change_percentage: "-1.5" }]));
+      return Promise.resolve(json([]));
+    });
+    const quote = await fetchCryptoQuote("ETH");
+    expect(quote).toMatchObject({ price: 20, changePercent: -1.5, source: "Gate.io" });
+  });
+
+  it("skips Binance for the quote once klines have cooled it", async () => {
+    let binanceQuotes = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance") && href.includes("klines")) return Promise.resolve(json({}, 451));
+      if (href.includes("binance") && href.includes("ticker")) {
+        binanceQuotes += 1;
+        return Promise.resolve(json({}, 451));
+      }
+      if (href.includes("okx.com") && href.includes("candles")) return Promise.resolve(json({ code: "0", data: hourly(240) }));
+      if (href.includes("okx.com") && href.includes("ticker")) {
+        return Promise.resolve(json({ code: "0", data: [{ last: "110", open24h: "100" }] }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("SOL", "1h");
+    expect(bundle.source).toBe("OKX");
+    const quote = await fetchCryptoQuote("SOL");
+    expect(quote?.source).toBe("OKX");
+    expect(quote?.changePercent).toBeCloseTo(10);
+    expect(binanceQuotes).toBe(0);
   });
 });
 

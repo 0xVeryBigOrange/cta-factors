@@ -1,6 +1,6 @@
 import type { Candle, Timeframe } from "../types";
 import { timeframeMs } from "../types";
-import { fetchJson, gates, HttpError, isAbort, sourceIsDown } from "./http";
+import { fetchJson, gates, HttpError, isAbort, SKIPPED_STATUS, sourceIsDown } from "./http";
 import { resample, sortCandles } from "./resample";
 
 const BINANCE_INTERVAL: Record<Timeframe, string> = {
@@ -103,6 +103,14 @@ function penalize(id: string): void {
   cooldown.set(id, Date.now() + 3 * 60_000);
 }
 
+/** Skip a host that just failed, and record that failure before the gate moves on. */
+function sourceHooks(id: string): { beforeFetch: () => boolean; onUnavailable: () => void } {
+  return {
+    beforeFetch: () => !cooled(id),
+    onUnavailable: () => penalize(id),
+  };
+}
+
 export function clearCryptoCooldown(): void {
   cooldown.clear();
 }
@@ -132,7 +140,7 @@ function spacingOk(candles: Candle[], tf: Timeframe): boolean {
 
 async function fromBinance(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const url = `https://data-api.binance.vision/api/v3/klines?symbol=${base}USDT&interval=${BINANCE_INTERVAL[tf]}&limit=1000`;
-  const data = await fetchJson(url, { source: "binance", gate: gates.binance, signal });
+  const data = await fetchJson(url, { source: "binance", gate: gates.binance, signal, ...sourceHooks("binance") });
   if (!Array.isArray(data)) return [];
   return sortCandles(
     data.flatMap((row) => {
@@ -145,7 +153,10 @@ async function fromBinance(base: string, tf: Timeframe, signal?: AbortSignal): P
 
 async function fromOkx(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const url = `https://www.okx.com/api/v5/market/candles?instId=${base}-USDT&bar=${OKX_BAR[tf]}&limit=300`;
-  const data = (await fetchJson(url, { source: "okx", gate: gates.okx, signal })) as { code?: string; data?: unknown[] };
+  const data = (await fetchJson(url, { source: "okx", gate: gates.okx, signal, ...sourceHooks("okx") })) as {
+    code?: string;
+    data?: unknown[];
+  };
   if (data.code && data.code !== "0") return [];
   const rows = data.data ?? [];
   return sortCandles(
@@ -159,7 +170,7 @@ async function fromOkx(base: string, tf: Timeframe, signal?: AbortSignal): Promi
 
 async function fromGate(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const url = `https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${base}_USDT&interval=${GATE_INTERVAL[tf]}&limit=999`;
-  const data = await fetchJson(url, { source: "gate", gate: gates.gate, signal });
+  const data = await fetchJson(url, { source: "gate", gate: gates.gate, signal, ...sourceHooks("gate") });
   if (!Array.isArray(data)) return [];
   return sortCandles(
     data.flatMap((row) => {
@@ -172,7 +183,10 @@ async function fromGate(base: string, tf: Timeframe, signal?: AbortSignal): Prom
 
 async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const url = `https://api.bitget.com/api/v2/spot/market/candles?symbol=${base}USDT&granularity=${BITGET_GRANULARITY[tf]}&limit=1000`;
-  const data = (await fetchJson(url, { source: "bitget", gate: gates.bitget, signal })) as { code?: string; data?: unknown[] };
+  const data = (await fetchJson(url, { source: "bitget", gate: gates.bitget, signal, ...sourceHooks("bitget") })) as {
+    code?: string;
+    data?: unknown[];
+  };
   if (data.code && data.code !== "00000") return [];
   return sortCandles(
     (data.data ?? []).flatMap((row) => {
@@ -186,7 +200,7 @@ async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Pr
 async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const pair = `${base === "BTC" ? "XBT" : base}USDT`;
   const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${KRAKEN_INTERVAL[tf]}`;
-  const data = (await fetchJson(url, { source: "kraken", gate: gates.kraken, signal })) as {
+  const data = (await fetchJson(url, { source: "kraken", gate: gates.kraken, signal, ...sourceHooks("kraken") })) as {
     error?: string[];
     result?: Record<string, unknown>;
   };
@@ -206,7 +220,7 @@ async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): 
   const granularity = COINBASE_GRANULARITY[tf];
   if (!granularity) return [];
   const url = `https://api.exchange.coinbase.com/products/${base}-USD/candles?granularity=${granularity}`;
-  const data = await fetchJson(url, { source: "coinbase", gate: gates.coinbase, signal });
+  const data = await fetchJson(url, { source: "coinbase", gate: gates.coinbase, signal, ...sourceHooks("coinbase") });
   if (!Array.isArray(data)) return [];
   return sortCandles(
     data.flatMap((row) => {
@@ -271,7 +285,13 @@ async function fromCoinGecko(base: string, tf: Timeframe, signal?: AbortSignal):
   // the daily market chart (about a year) instead.
   if (tf === "4h") {
     const url = `https://api.coingecko.com/api/v3/coins/${id}/ohlc?vs_currency=usd&days=30`;
-    const data = await fetchJson(url, { source: "coingecko", gate: gates.gecko, signal });
+    const data = await fetchJson(url, {
+      source: "coingecko",
+      gate: gates.gecko,
+      signal,
+      rateLimitRetries: 0,
+      ...sourceHooks("coingecko"),
+    });
     if (!Array.isArray(data)) return [];
     return sortCandles(
       data.flatMap((row) => {
@@ -282,7 +302,13 @@ async function fromCoinGecko(base: string, tf: Timeframe, signal?: AbortSignal):
     );
   }
   const url = `https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=usd&days=365&interval=daily`;
-  const data = (await fetchJson(url, { source: "coingecko", gate: gates.gecko, signal })) as {
+  const data = (await fetchJson(url, {
+    source: "coingecko",
+    gate: gates.gecko,
+    signal,
+    rateLimitRetries: 0,
+    ...sourceHooks("coingecko"),
+  })) as {
     prices?: unknown;
     total_volumes?: unknown;
   };
@@ -313,6 +339,7 @@ export async function fetchCryptoCandles(base: string, tf: Timeframe, signal?: A
       if (candles.length >= 240) return best;
     } catch (error) {
       if (isAbort(error)) throw error;
+      if (error instanceof HttpError && error.status === SKIPPED_STATUS) continue;
       lastError = error;
       if (sourceIsDown(error)) penalize(provider.id);
     }
@@ -322,23 +349,77 @@ export async function fetchCryptoCandles(base: string, tf: Timeframe, signal?: A
   throw new HttpError(`找不到 ${base}USDT 的 ${tf} 行情`, 404, "crypto");
 }
 
-export async function fetchCryptoQuote(
-  base: string,
-  signal?: AbortSignal,
-): Promise<{ price: number; changePercent: number } | null> {
-  try {
-    const data = (await fetchJson(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${base}USDT`, {
-      source: "binance",
-      gate: gates.binance,
-      signal,
-    })) as { lastPrice?: string; priceChangePercent?: string };
-    const price = Number(data.lastPrice);
-    const changePercent = Number(data.priceChangePercent);
-    if (!Number.isFinite(price)) return null;
-    return { price, changePercent: Number.isFinite(changePercent) ? changePercent : 0 };
-  } catch {
-    return null;
+export type CryptoQuote = { price: number; changePercent: number; source: string };
+
+function asQuote(price: unknown, changePercent: unknown, source: string): CryptoQuote | null {
+  const last = Number(price);
+  const change = Number(changePercent);
+  if (!Number.isFinite(last) || last <= 0) return null;
+  return { price: last, changePercent: Number.isFinite(change) ? change : 0, source };
+}
+
+function percentFromOpen(last: number, open: number): number {
+  if (!(open > 0) || !Number.isFinite(last)) return 0;
+  return ((last - open) / open) * 100;
+}
+
+async function quoteBinance(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const data = (await fetchJson(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${base}USDT`, {
+    source: "binance",
+    gate: gates.binance,
+    signal,
+    ...sourceHooks("binance"),
+  })) as { lastPrice?: string; priceChangePercent?: string };
+  return asQuote(data.lastPrice, data.priceChangePercent, "Binance");
+}
+
+async function quoteOkx(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const data = (await fetchJson(`https://www.okx.com/api/v5/market/ticker?instId=${base}-USDT`, {
+    source: "okx",
+    gate: gates.okx,
+    signal,
+    ...sourceHooks("okx"),
+  })) as { code?: string; data?: Array<{ last?: string; open24h?: string }> };
+  if (data.code && data.code !== "0") return null;
+  const row = data.data?.[0];
+  const last = Number(row?.last);
+  return asQuote(last, percentFromOpen(last, Number(row?.open24h)), "OKX");
+}
+
+async function quoteGate(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const data = await fetchJson(`https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${base}_USDT`, {
+    source: "gate",
+    gate: gates.gate,
+    signal,
+    ...sourceHooks("gate"),
+  });
+  const row = (Array.isArray(data) ? data[0] : null) as { last?: string; change_percentage?: string } | null;
+  return asQuote(row?.last, row?.change_percentage, "Gate.io");
+}
+
+const QUOTE_PROVIDERS: { id: string; fetch: (base: string, signal?: AbortSignal) => Promise<CryptoQuote | null> }[] = [
+  { id: "binance", fetch: quoteBinance },
+  { id: "okx", fetch: quoteOkx },
+  { id: "gate", fetch: quoteGate },
+];
+
+/**
+ * Last price and 24h change. Same cooldown as the candle chain, so a Binance
+ * 451 on klines also skips the ticker. OKX and Gate cover the geo-block.
+ */
+export async function fetchCryptoQuote(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  for (const provider of QUOTE_PROVIDERS) {
+    if (cooled(provider.id)) continue;
+    try {
+      const quote = await provider.fetch(base, signal);
+      if (quote) return quote;
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      if (error instanceof HttpError && error.status === SKIPPED_STATUS) continue;
+      if (sourceIsDown(error)) penalize(provider.id);
+    }
   }
+  return null;
 }
 
 export { BINANCE_INTERVAL };
