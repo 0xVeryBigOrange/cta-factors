@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resample, resampleUsCashSession } from "./resample";
-import { parseTencentKlines, parseTencentQuote } from "./tencent";
+import { fetchTencentQuotes, parseTencentKlines, parseTencentQuote, tencentQuoteCode } from "./tencent";
 import type { Candle } from "../types";
 
 function hour(time: number, close: number, volume = 10): Candle {
@@ -125,6 +125,46 @@ describe("US cash-session 4h bars", () => {
 });
 
 describe("tencent parsers", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("strips the venue suffix the quote host rejects", () => {
+    expect(tencentQuoteCode("usAAPL.OQ")).toBe("usAAPL");
+    expect(tencentQuoteCode("usSPY.AM")).toBe("usSPY");
+    expect(tencentQuoteCode("usJPM.N")).toBe("usJPM");
+    expect(tencentQuoteCode("usXYZ.PS")).toBe("usXYZ");
+    expect(tencentQuoteCode("usAAPL.oq")).toBe("usAAPL");
+    expect(tencentQuoteCode("usBRK.B")).toBe("usBRK.B");
+    expect(tencentQuoteCode("usBRK.B.N")).toBe("usBRK.B");
+    expect(tencentQuoteCode("usAAPL")).toBe("usAAPL");
+  });
+
+  it("requests the ticker id and still reads the venue code from the body", async () => {
+    let seen = "";
+    vi.stubGlobal("fetch", (url: string) => {
+      seen = String(url);
+      return Promise.resolve(
+        new Response(
+          'v_usAAPL="200~苹果~AAPL.OQ~342.56~349.21~352.87~80692545~~~~~~~~~~~~~~~~~~~~~~~~~~2026-11-20 16:00:04~-6.65~-1.90~354.34~340.56~USD";',
+          { status: 200, headers: { "content-type": "text/plain" } },
+        ),
+      );
+    });
+    const quotes = await fetchTencentQuotes(["usAAPL.OQ", "usAAPL"]);
+    expect(seen).toContain("q=usAAPL");
+    expect(seen).not.toContain("OQ");
+    expect(quotes).toHaveLength(1);
+    expect(quotes[0]?.code).toBe("AAPL.OQ");
+    expect(quotes[0]?.price).toBeCloseTo(342.56);
+  });
+
+  it("does not treat an unmatched quote id as a price", () => {
+    const quote = parseTencentQuote('v_pv_none_match="1";');
+    expect(quote?.price).toBeUndefined();
+    expect(quote?.code).toBe("PV_NONE_MATCH");
+  });
+
   it("reads daily rows as open, close, high, low, volume", () => {
     const candles = parseTencentKlines(
       {
