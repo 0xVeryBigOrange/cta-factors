@@ -41,6 +41,18 @@ export function parseTencentKlines(payload: unknown, code: string, period: "day"
   return sortCandles(candles);
 }
 
+/** Venue suffix on a kline id. The quote host does not accept it. */
+const TENCENT_EXCHANGE_SUFFIX = /\.(?:OQ|N|AM|PS)$/i;
+
+/**
+ * Quote id for `qt.gtimg.cn`. Kline ids look like `usAAPL.OQ` or `usSPY.AM`.
+ * That host answers those with `v_pv_none_match` and no price. Drop only the
+ * venue suffix so `usBRK.B` stays intact.
+ */
+export function tencentQuoteCode(code: string): string {
+  return code.replace(TENCENT_EXCHANGE_SUFFIX, "");
+}
+
 export function parseTencentQuote(text: string): TencentQuote | null {
   return parseTencentQuotes(text)[0] ?? null;
 }
@@ -98,8 +110,9 @@ export async function resolveTencentCode(symbol: string, preset: string | undefi
 }
 
 export async function fetchTencentQuotes(codes: string[], signal?: AbortSignal): Promise<TencentQuote[]> {
-  if (!codes.length) return [];
-  const url = `https://qt.gtimg.cn/q=${codes.join(",")}`;
+  const quoteCodes = [...new Set(codes.map(tencentQuoteCode).filter(Boolean))];
+  if (!quoteCodes.length) return [];
+  const url = `https://qt.gtimg.cn/q=${quoteCodes.join(",")}`;
   const text = await fetchText(url, { source: "tencent", gate: gates.tencent, signal });
   return parseTencentQuotes(text);
 }
