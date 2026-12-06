@@ -131,15 +131,16 @@ export const LITERATURE_FACTORS: Factor[] = [
     category: "trend",
     minBars: 70,
     summary: "价格相对指数均线的偏离，再除以绝对价格变化的指数平均。",
-    rule: "信号为正做多，为负做空。偏离大约达到 2 倍波动后封顶。跨度是 64 根当前周期 K 线，不是日历上的 5 个月。",
+    rule: "用最新收盘相对同期指数均线。信号为正做多，为负做空。偏离大约达到 2 倍波动后封顶。跨度是 64 根当前周期 K 线，不是日历上的 5 个月。",
     citation: "Lempérière, Deremble, Seager, Potters, Bouchaud (2014) Two Centuries of Trend Following.",
     compute: (candles) => {
       const price = closes(candles);
-      const average = lastFinite(ema(price, 64), 1);
+      // Lempérière et al.: (p_n − EMA_n) / σ_n on the same bar. σ is the EWM of |Δp|.
+      const average = lastFinite(ema(price, 64));
       const sigma = ewmAbsChange(price, 64);
-      const previous = price[price.length - 2];
-      if (average == null || sigma == null || previous == null) return null;
-      return reading(capUnit((previous - average) / sigma, 1), 0.05);
+      const last = price[price.length - 1];
+      if (average == null || sigma == null || last == null) return null;
+      return reading(capUnit((last - average) / sigma, 1), 0.05);
     },
   },
   {
