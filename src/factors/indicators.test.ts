@@ -123,6 +123,26 @@ describe("forecast scaling", () => {
     expect(forecastDiversificationMultiplier(40, 0)).toBe(2.5);
   });
 
+  it("moves CFM trend with the latest close against the same-bar EMA", () => {
+    const factor = FACTORS.find((item) => item.id === "cfm-trend");
+    const base = candles(Array.from({ length: 96 }, (_, i) => 100 + (i % 2 === 0 ? 0.2 : -0.2)));
+    const calm = factor?.compute(base, { timeframe: "1d" });
+    const risen = factor?.compute(
+      base.map((candle, index) => (index === base.length - 1 ? { ...candle, close: 108, high: 108 } : candle)),
+      { timeframe: "1d" },
+    );
+    const fallen = factor?.compute(
+      base.map((candle, index) => (index === base.length - 1 ? { ...candle, close: 92, low: 92 } : candle)),
+      { timeframe: "1d" },
+    );
+    expect(Math.abs(calm?.strength ?? 1)).toBeLessThan(0.35);
+    expect(risen?.direction).toBe("long");
+    expect(fallen?.direction).toBe("short");
+    expect((risen?.strength ?? 0) - (calm?.strength ?? 0)).toBeGreaterThan(0.4);
+    expect((calm?.strength ?? 0) - (fallen?.strength ?? 0)).toBeGreaterThan(0.4);
+    expect(factor?.compute(trend(120, 100, 0.5), { timeframe: "1h" })?.direction).toBe("long");
+  });
+
   it("reads vol-scaled time-series momentum as long on a steady rise", () => {
     const factor = FACTORS.find((item) => item.id === "tsmom-120");
     expect(factor?.compute(upTrend(), { timeframe: "1h" })?.direction).toBe("long");
