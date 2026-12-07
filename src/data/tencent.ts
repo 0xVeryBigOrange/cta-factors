@@ -53,6 +53,40 @@ export function tencentQuoteCode(code: string): string {
   return code.replace(TENCENT_EXCHANGE_SUFFIX, "");
 }
 
+/**
+ * Quote ids for cached US names. A stored kline id loses its venue suffix.
+ * A name that was never given one is still requested as `us` plus the ticker;
+ * `qt.gtimg.cn` accepts that and answers with the venue form in the body.
+ */
+export function equityQuoteIds(items: { symbol: string; preset?: string }[]): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const symbol = item.symbol.trim().toUpperCase();
+    if (!symbol) continue;
+    const id = tencentQuoteCode(item.preset?.trim() || `us${symbol}`);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Map a Tencent quote code back onto a watchlist ticker.
+ * The body uses the venue form (`JPM.N`, `BRK.B.N`) or the request id (`usJPM`).
+ */
+export function symbolForTencentQuote(code: string, symbols: readonly string[]): string | undefined {
+  const wanted = new Map(symbols.map((symbol) => [symbol.toUpperCase(), symbol]));
+  const stripped = tencentQuoteCode(code.trim().toUpperCase());
+  if (wanted.has(stripped)) return wanted.get(stripped);
+  if (stripped.startsWith("US")) {
+    const bare = stripped.slice(2);
+    if (wanted.has(bare)) return wanted.get(bare);
+  }
+  return undefined;
+}
+
 export function parseTencentQuote(text: string): TencentQuote | null {
   return parseTencentQuotes(text)[0] ?? null;
 }
