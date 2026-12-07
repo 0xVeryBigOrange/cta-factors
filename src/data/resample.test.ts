@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resample, resampleUsCashSession } from "./resample";
-import { fetchTencentQuotes, parseTencentKlines, parseTencentQuote, tencentQuoteCode } from "./tencent";
+import { equityQuoteIds, fetchTencentQuotes, parseTencentKlines, parseTencentQuote, symbolForTencentQuote, tencentQuoteCode } from "./tencent";
 import type { Candle } from "../types";
 
 function hour(time: number, close: number, volume = 10): Candle {
@@ -184,6 +184,23 @@ describe("tencent parsers", () => {
     expect(candles[0].high).toBeCloseTo(354.34);
     expect(candles[0].low).toBeCloseTo(340.56);
     expect(candles[0].volume).toBe(80692545);
+  });
+
+  it("quotes a cached name that has no stored venue suffix", () => {
+    expect(equityQuoteIds([
+      { symbol: "AAPL", preset: "usAAPL.OQ" },
+      { symbol: "SPY", preset: "usSPY.AM" },
+      { symbol: "JPM" },
+      { symbol: "BRK.B" },
+      { symbol: "jpm" },
+    ])).toEqual(["usAAPL", "usSPY", "usJPM", "usBRK.B"]);
+    const symbols = ["AAPL", "JPM", "BRK.B", "GLD"];
+    expect(symbolForTencentQuote("AAPL.OQ", symbols)).toBe("AAPL");
+    expect(symbolForTencentQuote("JPM.N", symbols)).toBe("JPM");
+    expect(symbolForTencentQuote("BRK.B.N", symbols)).toBe("BRK.B");
+    expect(symbolForTencentQuote("GLD.AM", symbols)).toBe("GLD");
+    expect(symbolForTencentQuote("usJPM", symbols)).toBe("JPM");
+    expect(symbolForTencentQuote("PV_NONE_MATCH", symbols)).toBeUndefined();
   });
 
   it("reads the delayed quote fields used for last price", () => {

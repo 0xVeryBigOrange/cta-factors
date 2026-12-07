@@ -9,7 +9,7 @@ import { isAbort } from "./http";
 import { resampleUsCashSession } from "./resample";
 import { displayName, tencentPreset } from "./symbols";
 import { PATCHED_EQUITY_SOURCE, appendMissingSessions } from "./equity-extend";
-import { fetchTencentKlines, fetchTencentQuotes, resolveTencentCode } from "./tencent";
+import { equityQuoteIds, fetchTencentKlines, fetchTencentQuotes, resolveTencentCode, symbolForTencentQuote } from "./tencent";
 
 const TTL: Record<Timeframe, number> = {
   "5m": 20_000,
@@ -582,22 +582,15 @@ class Engine {
   private async refreshStockQuotes(): Promise<void> {
     if (Date.now() - this.quoteAt < 60_000) return;
     const stocks = this.items.filter((item) => item.market === "stock");
-    const codes: string[] = [];
-    const owners = new Map<string, string>();
-    for (const stock of stocks) {
-      const preset = tencentPreset(stock.symbol);
-      if (!preset) continue;
-      codes.push(preset);
-      owners.set(preset.toUpperCase(), stock.symbol);
-      owners.set(preset.replace(/^us/i, "").toUpperCase(), stock.symbol);
-    }
+    const codes = equityQuoteIds(stocks.map((stock) => ({ symbol: stock.symbol, preset: tencentPreset(stock.symbol) })));
     if (!codes.length) return;
     this.quoteAt = Date.now();
     try {
       const quotes = await fetchTencentQuotes(codes);
+      const symbols = stocks.map((stock) => stock.symbol);
       const next = { ...this.quotes };
       for (const quote of quotes) {
-        const symbol = owners.get(quote.code.toUpperCase());
+        const symbol = symbolForTencentQuote(quote.code, symbols);
         if (!symbol || quote.price == null) continue;
         const key = `stock:${symbol}`;
         next[key] = {
