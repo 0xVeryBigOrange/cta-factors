@@ -4,7 +4,14 @@ import { TIMEFRAMES } from "../types";
 import { BINANCE_INTERVAL, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
 import { fetchDerivatives } from "./derivatives";
 import { reconcileEquityVolumes } from "../../scripts/equity-cache.mjs";
-import { fetchYahooCandles, loadEquityFile, rowsToCandles, clearEquityFileCache, type EquityFile, type EquitySeriesKey } from "./equities";
+import {
+  equityPublishKey,
+  fetchYahooCandles,
+  loadEquityFile,
+  rowsToCandles,
+  type EquityFile,
+  type EquitySeriesKey,
+} from "./equities";
 import { isAbort } from "./http";
 import { resampleUsCashSession } from "./resample";
 import { displayName, tencentPreset } from "./symbols";
@@ -100,6 +107,8 @@ class Engine {
   private running = 0;
   private controllers = new Map<string, AbortController>();
   private stockLoadedAt = new Map<string, number>();
+  /** Last published Yahoo file applied for a symbol. Same key means do not wipe a Tencent splice. */
+  private stockPublishKey = new Map<string, string>();
   private quoteAt = 0;
   private socket: WebSocket | null = null;
   private socketSymbol = "";
@@ -149,11 +158,16 @@ class Engine {
   }
 
   refreshNow(): void {
-    clearEquityFileCache();
     this.stockLoadedAt.clear();
     this.quoteAt = 0;
     const series = { ...this.series };
     for (const key of Object.keys(series)) {
+      // Stock candles stay until a newer JSON arrives. Zeroing them makes the
+      // header clock blank when the recheck finds the same file.
+      if (key.startsWith("stock:")) {
+        if (series[key].final) series[key] = { ...series[key], final: false };
+        continue;
+      }
       if (series[key].status === "ready") series[key] = { ...series[key], updatedAt: 0 };
       if (series[key].final) series[key] = { ...series[key], final: false, updatedAt: 0 };
     }
@@ -319,14 +333,21 @@ class Engine {
       this.commit();
     }
     try {
-      const file = await loadEquityFile(symbol);
+      const haveDaily = this.series[seriesKey(item, "1d")]?.status === "ready";
+      const file = await loadEquityFile(symbol, haveDaily);
       if (signal.aborted || !this.hasItem(item)) return;
       if (file && hasBars(file)) {
-        this.applyFile(item, file);
-        const appliedAt = this.series[seriesKey(item, "1d")]?.updatedAt;
+        const key = equityPublishKey(file);
+        const dailyKey = seriesKey(item, "1d");
+        const unchanged = haveDaily && this.stockPublishKey.get(symbol) === key;
+        if (!unchanged) {
+          this.applyFile(item, file);
+          this.stockPublishKey.set(symbol, key);
+        }
+        const appliedAt = this.series[dailyKey]?.updatedAt;
         void this.extendStockDaily(item, signal).then((applied) => {
           if (applied || !this.hasItem(item)) return;
-          if (this.series[seriesKey(item, "1d")]?.updatedAt !== appliedAt) return;
+          if (this.series[dailyKey]?.updatedAt !== appliedAt) return;
           this.stockLoadedAt.set(symbol, Date.now() - 8 * 60_000);
         });
       } else if (import.meta.env.DEV) {
@@ -397,15 +418,15 @@ class Engine {
   /**
    * The published Yahoo file can miss a session when GitHub drops the hourly
    * schedule. Tencent's daily bars are readable from the browser, so a missing
-   * or still-partial cash session is filled from there. Intraday bars stay on
-   * the published cache.
+   * or still-partial cash session is filled from there. Called again on the
+   * stock reload so a patch taken before the close can be revised after it.
+   * Intraday bars stay on the published cache.
    */
   private async extendStockDaily(item: WatchItem, signal: AbortSignal): Promise<boolean> {
     const dailyKey = seriesKey(item, "1d");
     const weekKey = seriesKey(item, "1w");
     const before = this.series[dailyKey];
     if (before?.status !== "ready" || !before.source?.includes("Yahoo Finance") || !before.candles.length) return true;
-    if (before.source.includes("腾讯补齐")) return true;
     try {
       const preset = tencentPreset(item.symbol);
       const code = preset ?? (await resolveTencentCode(item.symbol, undefined, signal));

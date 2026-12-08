@@ -52,13 +52,20 @@ function sessionCandle(item: Dated, openUtc: number): Candle {
   };
 }
 
+/** A finished session can multiply volume while the last print barely moves. */
+const VOLUME_REVISE_TOLERANCE = 0.25;
+
 function moved(before: Candle, after: Candle): boolean {
   const scale = Math.abs(before.close) || 1;
-  return (
+  if (
     Math.abs(before.close - after.close) / scale > REVISE_TOLERANCE ||
     Math.abs(before.high - after.high) / scale > REVISE_TOLERANCE ||
     Math.abs(before.low - after.low) / scale > REVISE_TOLERANCE
-  );
+  ) {
+    return true;
+  }
+  if (!(before.volume > 0) || !(after.volume > 0)) return false;
+  return Math.abs(after.volume - before.volume) / before.volume > VOLUME_REVISE_TOLERANCE;
 }
 
 /**
@@ -118,7 +125,9 @@ function applyWeek(weekly: Candle[], daily: readonly Candle[], weekOpen: number,
  * Yahoo bars use the cash-session timestamp. A session is appended only after
  * the open, and a not-yet-closed session is kept only when it is today's.
  * The overlap close has to match; a gap past the tolerance means the series
- * are not comparable and nothing is changed.
+ * are not comparable and nothing is changed. Running it again on an already
+ * patched series only applies the new delta, including a volume jump after
+ * the close when the last print itself barely moved.
  */
 export function appendMissingSessions(
   daily: readonly Candle[],

@@ -81,12 +81,35 @@ export function parseYahooChart(
   };
 }
 
-export async function loadEquityFile(symbol: string): Promise<EquityFile | null> {
-  if (fileCache.has(symbol)) return fileCache.get(symbol) ?? null;
+const PUBLISH_KEYS: EquitySeriesKey[] = ["5m", "15m", "30m", "1h", "1d", "1w"];
+
+/**
+ * Identity of a published Yahoo file. A new Actions run changes `fetchedAt`
+ * or the last bar; a byte-for-byte recheck does not.
+ */
+export function equityPublishKey(file: Pick<EquityFile, "fetchedAt" | "price" | "series" | "seriesFetchedAt">): string {
+  const parts = PUBLISH_KEYS.map((key) => {
+    const rows = file.series?.[key];
+    const last = Array.isArray(rows) && rows.length ? rows[rows.length - 1] : undefined;
+    const stamp = file.seriesFetchedAt?.[key] ?? "";
+    const time = Array.isArray(last) ? last[0] : "";
+    const close = Array.isArray(last) ? last[4] : "";
+    const volume = Array.isArray(last) ? last[5] : "";
+    return `${key}:${rows?.length ?? 0}:${time}:${close}:${volume}:${stamp}`;
+  });
+  return `${file.fetchedAt}|${file.price ?? ""}|${parts.join("|")}`;
+}
+
+export async function loadEquityFile(symbol: string, refresh = false): Promise<EquityFile | null> {
+  if (!refresh && fileCache.has(symbol)) return fileCache.get(symbol) ?? null;
+  const previous = fileCache.get(symbol) ?? null;
   try {
     const url = new URL(`data/equities/${encodeURIComponent(symbol)}.json`, document.baseURI);
-    const response = await fetch(url);
+    // Pages sends max-age=600. Revalidate so a publish after the cash close is
+    // not hidden behind that cache. The caller still keeps `previous` on failure.
+    const response = await fetch(url, { cache: "no-cache" });
     if (!response.ok) {
+      if (refresh && previous) return previous;
       fileCache.set(symbol, null);
       return null;
     }
@@ -94,6 +117,7 @@ export async function loadEquityFile(symbol: string): Promise<EquityFile | null>
     fileCache.set(symbol, file);
     return file;
   } catch {
+    if (refresh && previous) return previous;
     fileCache.set(symbol, null);
     return null;
   }

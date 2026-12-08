@@ -107,6 +107,35 @@ describe("append missing equity sessions", () => {
     expect(week.volume).toBe(11 + 12 + 13);
   });
 
+  it("revises volume when the close print barely moved, and a second pass only adds the delta", () => {
+    const partial = [
+      daily[0],
+      bar("2026-12-01T14:30:00Z", 350.99, 351.72, 348.45, 351.19, 12_000_000),
+    ];
+    const week = [bar("2026-11-30T05:00:00Z", 359.05, 359.44, 348.45, 351.19, 12_000_000 + 62_214_900)];
+    const mid = appendMissingSessions(
+      partial,
+      week,
+      [...overlap.slice(0, 1), tencent("2026-12-01", 350.99, 351.72, 348.45, 351.2, 20_000_000)],
+      Date.parse("2026-12-02T04:00:00Z"),
+    );
+    expect(mid.added).toEqual(["2026-12-01"]);
+    expect(mid.daily[1].close).toBeCloseTo(351.2);
+    expect(mid.daily[1].volume).toBe(20_000_000);
+    expect(mid.weekly[0].volume).toBe(62_214_900 + 20_000_000);
+
+    const closed = appendMissingSessions(
+      mid.daily,
+      mid.weekly,
+      overlap,
+      Date.parse("2026-12-02T04:10:00Z"),
+    );
+    expect(closed.added).toEqual(["2026-12-01"]);
+    expect(closed.daily[1].close).toBeCloseTo(351.19);
+    expect(closed.daily[1].volume).toBe(38_480_745);
+    expect(closed.weekly[0].volume).toBe(62_214_900 + 38_480_745);
+  });
+
   it("does not append a holiday that Tencent happens to print", () => {
     const christmasEve = [
       bar("2026-12-23T14:30:00Z", 100, 101, 99, 100, 10),
