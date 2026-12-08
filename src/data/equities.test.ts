@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { parseYahooChart, rowsToCandles } from "./equities";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { clearEquityFileCache, equityPublishKey, loadEquityFile, parseYahooChart, rowsToCandles } from "./equities";
+
+afterEach(() => {
+  clearEquityFileCache();
+  vi.unstubAllGlobals();
+});
 
 describe("yahoo candles", () => {
   it("repairs a published series that still has the close print and a split week", () => {
@@ -36,5 +41,45 @@ describe("yahoo candles", () => {
     expect(parsed.candles).toHaveLength(1);
     expect(parsed.candles[0].close).toBeCloseTo(716.7);
     expect(parsed.candles[0].time).toBe(Date.parse("2026-11-25T14:30:00Z"));
+  });
+});
+
+describe("published equity identity", () => {
+  const file = {
+    symbol: "AAPL",
+    source: "yahoo" as const,
+    fetchedAt: 10,
+    price: 100,
+    series: { "1d": [[1, 1, 1, 1, 100, 5]] },
+  };
+
+  it("stays put when the same file is read again", () => {
+    expect(equityPublishKey(file)).toBe(equityPublishKey({ ...file, series: { "1d": [[1, 1, 1, 1, 100, 5]] } }));
+  });
+
+  it("changes when the last close or the publish time changes", () => {
+    expect(equityPublishKey({ ...file, series: { "1d": [[1, 1, 1, 1, 101, 5]] } })).not.toBe(equityPublishKey(file));
+    expect(equityPublishKey({ ...file, fetchedAt: 11 })).not.toBe(equityPublishKey(file));
+  });
+});
+
+describe("equity file recheck", () => {
+  it("revalidates and keeps the previous copy when the recheck fails", async () => {
+    vi.stubGlobal("document", { baseURI: "https://example.test/cta-factors/" });
+    const body = { symbol: "AAPL", source: "yahoo", fetchedAt: 10, series: { "1d": [[1, 1, 1, 1, 1, 1]] } };
+    let calls = 0;
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      calls += 1;
+      expect(init?.cache).toBe("no-cache");
+      if (calls === 1) return new Response(JSON.stringify(body), { status: 200 });
+      return new Response("no", { status: 500 });
+    });
+    const first = await loadEquityFile("AAPL");
+    expect(first?.fetchedAt).toBe(10);
+    expect(await loadEquityFile("AAPL")).toBe(first);
+    expect(calls).toBe(1);
+    const again = await loadEquityFile("AAPL", true);
+    expect(again?.fetchedAt).toBe(10);
+    expect(calls).toBe(2);
   });
 });
