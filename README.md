@@ -17,7 +17,7 @@
 - 因子矩阵：行是分组后的因子，列是周期。绿色为多，红色为空，灰色为中性，颜色深浅表示强度。
 - 综合概率：每个周期把全部因子合成一个多头概率。
 - 自选总览：全部代码 × 全部周期，可按强多（≥65%）、强空（≤35%）、中性筛选，并可排序。
-- 加密在 Binance 公共 WebSocket 可用时实时推送 K 线，否则轮询。页面显示最近刷新时间和最新 K 线时间。美股若使用构建时的 Yahoo 缓存，还会显示该缓存的抓取时间，并在缓存过旧时提示。
+- 加密在 K 线来自 Binance 且公共 WebSocket 在几秒内连上时实时推送，否则轮询。页面显示最近刷新时间和最新 K 线时间。美股若使用构建时的 Yahoo 缓存，还会显示该缓存的抓取时间，并在缓存过旧时提示。
 
 ## 数据源与局限
 
@@ -25,7 +25,7 @@
 
 K 线按下面的顺序尝试，谁先返回足够长度且间隔正确的数据就用谁：
 
-1. **Binance 公共行情** `https://data-api.binance.vision`（现货 K 线，响应带 `Access-Control-Allow-Origin: *`，浏览器可直接访问）。实时推送使用 `wss://data-stream.binance.vision`。
+1. **Binance 公共行情** `https://data-api.binance.vision`（现货 K 线，响应带 `Access-Control-Allow-Origin: *`，浏览器可直接访问）。K 线来自 Binance 时，实时推送使用 `wss://data-stream.binance.vision`。已经改走其他交易所就不再连接这条推送。连接若 4 秒内没有打开就关掉并改轮询，避免地区限制把页面停在「等待」。
 2. OKX 现货 K 线（会按请求来源回显 CORS）。
 3. Gate.io 现货。
 4. Bitget 现货。

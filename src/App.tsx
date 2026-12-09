@@ -280,7 +280,7 @@ export function App() {
       <footer>
         <p>
           加密 K 线优先使用 Binance 公共行情（data-api.binance.vision，支持浏览器跨域），失败时依次尝试 OKX、Gate.io、Bitget、Kraken、Coinbase、CoinGecko。
-          最新价和 24 小时涨跌在 Binance 不可用时改用 OKX，再到 Gate.io。实时推送使用 Binance 公共 WebSocket。衍生品（资金费率、持仓量、多空比、基差）来自 Gate.io，失败时用 Bitget。
+          最新价和 24 小时涨跌在 Binance 不可用时改用 OKX，再到 Gate.io。K 线来自 Binance 时用它的公共 WebSocket 推送，换源或几秒内连不上则轮询。衍生品（资金费率、持仓量、多空比、基差）来自 Gate.io，失败时用 Bitget。
           美股默认股票池在构建时由 GitHub Actions 从 Yahoo Finance 图表接口拉取并写入静态 JSON；浏览器里用腾讯行情补充报价，并在缓存缺了交易日或收盘价仍停在盘中时补上日线、并进当周。已打开的页面大约每 10 分钟再核对一次。没有缓存的代码只有日线 / 周线。
         </p>
         <p>
