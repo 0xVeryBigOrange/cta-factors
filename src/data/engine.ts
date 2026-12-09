@@ -2,6 +2,7 @@ import type { Derivatives } from "../factors/catalog";
 import type { Candle, Timeframe, WatchItem } from "../types";
 import { TIMEFRAMES } from "../types";
 import { BINANCE_INTERVAL, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
+import { BINANCE_STREAM_OPEN_MS, binanceStreamWanted } from "./stream";
 import { fetchDerivatives } from "./derivatives";
 import { reconcileEquityVolumes } from "../../scripts/equity-cache.mjs";
 import {
@@ -112,6 +113,7 @@ class Engine {
   private quoteAt = 0;
   private socket: WebSocket | null = null;
   private socketSymbol = "";
+  private socketTimer = 0;
   private wsAttempts = 0;
   private commitTimer = 0;
 
@@ -261,6 +263,7 @@ class Engine {
         },
       };
       this.commit();
+      if (this.isActive(item)) this.syncSocket();
     } catch (error) {
       if (isAbort(error) || !this.hasItem(item)) return;
       if (current?.status === "ready" && current.candles.length > 0) return;
@@ -630,6 +633,22 @@ class Engine {
     }
   }
 
+  private cryptoSources(item: WatchItem): (string | undefined)[] {
+    return TIMEFRAMES.map((tf) => this.series[seriesKey(item, tf.id)]?.source);
+  }
+
+  private clearSocketTimer(): void {
+    if (!this.socketTimer || typeof window === "undefined") return;
+    window.clearTimeout(this.socketTimer);
+    this.socketTimer = 0;
+  }
+
+  /**
+   * Binance klines only. A 451 on the REST host also blocks this socket in some
+   * regions, and the socket can stay CONNECTING instead of erroring. Candles
+   * from OKX or later are polled; attaching the stream would ignore its
+   * messages and leave the header on "等待".
+   */
   private syncSocket(): void {
     if (typeof WebSocket === "undefined") return;
     const active = this.active;
@@ -637,6 +656,14 @@ class Engine {
       this.closeSocket();
       if (this.live !== "poll") {
         this.live = this.items.length ? "poll" : "off";
+        this.commit();
+      }
+      return;
+    }
+    if (!binanceStreamWanted(this.cryptoSources(active))) {
+      this.closeSocket();
+      if (this.live !== "poll") {
+        this.live = "poll";
         this.commit();
       }
       return;
@@ -651,28 +678,53 @@ class Engine {
       ws = new WebSocket(`wss://data-stream.binance.vision/stream?streams=${streams}`);
     } catch {
       this.live = "poll";
+      this.commit();
       return;
     }
     this.socket = ws;
+    this.socketTimer = window.setTimeout(() => {
+      this.socketTimer = 0;
+      if (this.socket !== ws || ws.readyState === WebSocket.OPEN) return;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      try {
+        ws.close();
+      } catch {
+        /* already closing */
+      }
+      this.noteSocketClosed(ws, active);
+    }, BINANCE_STREAM_OPEN_MS);
     ws.onopen = () => {
+      if (this.socket !== ws) return;
+      this.clearSocketTimer();
       this.wsAttempts = 0;
       this.live = "ws";
       this.commit();
     };
-    ws.onmessage = (event) => this.onKline(active, event.data);
+    ws.onmessage = (event) => {
+      if (this.socket !== ws) return;
+      this.onKline(active, event.data);
+    };
     ws.onerror = () => {
       this.live = "poll";
     };
-    ws.onclose = () => {
-      if (this.socket !== ws) return;
-      this.socket = null;
-      this.live = "poll";
-      this.commit();
-      if (this.active && itemKey(this.active) === itemKey(active) && this.wsAttempts < 4) {
-        this.wsAttempts += 1;
-        window.setTimeout(() => this.syncSocket(), 4000);
-      }
-    };
+    ws.onclose = () => this.noteSocketClosed(ws, active);
+  }
+
+  private noteSocketClosed(ws: WebSocket, active: WatchItem): void {
+    this.clearSocketTimer();
+    if (this.socket !== ws) return;
+    this.socket = null;
+    this.socketSymbol = "";
+    this.live = "poll";
+    this.commit();
+    if (!this.active || itemKey(this.active) !== itemKey(active)) return;
+    if (this.wsAttempts >= 4) return;
+    if (!binanceStreamWanted(this.cryptoSources(this.active))) return;
+    this.wsAttempts += 1;
+    window.setTimeout(() => this.syncSocket(), 4_000);
   }
 
   private onKline(item: WatchItem, raw: unknown): void {
@@ -717,12 +769,23 @@ class Engine {
   }
 
   private closeSocket(): void {
-    if (!this.socket) return;
+    this.clearSocketTimer();
+    if (!this.socket) {
+      this.socketSymbol = "";
+      return;
+    }
     const socket = this.socket;
     this.socket = null;
     this.socketSymbol = "";
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
     socket.onclose = null;
-    socket.close();
+    try {
+      socket.close();
+    } catch {
+      /* already closing */
+    }
   }
 
   private commitSoon(): void {
