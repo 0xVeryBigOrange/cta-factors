@@ -310,6 +310,64 @@ describe("session volume", () => {
     const series = { "5m": intraday, "1d": [bar("2026-11-30T14:30:00Z", 100)] };
     expect(reconcileEquityVolumes(series, at("2026-12-01T22:00:00Z"))).toBe(series);
   });
+
+  it("cuts a short bar that prints more than the hour containing it", () => {
+    const hour = [bar("2026-12-03T17:30:00Z", 2_000_000)];
+    const five = [
+      bar("2026-12-03T17:30:00Z", 200_000),
+      bar("2026-12-03T18:10:00Z", 18_150_469),
+      bar("2026-12-03T18:15:00Z", 190_000),
+    ];
+    const fifteen = [bar("2026-12-03T18:00:00Z", 18_457_143)];
+    const fitted = [bar("2026-12-03T17:35:00Z", 2_400_000)];
+    const daily = [bar("2026-12-03T14:30:00Z", 40_000_000)];
+    const now = at("2026-12-03T18:45:00Z");
+    const series = reconcileEquityVolumes({ "5m": five, "15m": fifteen, "30m": fitted, "1h": hour, "1d": daily }, now);
+    expect(series["5m"].map((row) => row[5])).toEqual([200_000, 1_610_000, 190_000]);
+    expect(series["5m"][1].slice(0, 5)).toEqual(five[1].slice(0, 5));
+    expect(series["15m"].map((row) => row[5])).toEqual([2_000_000]);
+    expect(series["30m"]).toBe(fitted);
+    expect(series["1h"]).toBe(hour);
+    expect(series["1d"]).toBe(daily);
+    expect(reconcileEquityVolumes(series, now)["5m"]).toBe(series["5m"]);
+    expect(reconcileEquityVolumes(series, now)["15m"]).toBe(series["15m"]);
+  });
+
+  it("splits the hour's leftover across two impossible bars and then applies the daily cap", () => {
+    const hour = [bar("2026-12-03T17:30:00Z", 1_000)];
+    const five = [bar("2026-12-03T17:30:00Z", 4_000), bar("2026-12-03T17:35:00Z", 6_000)];
+    const daily = [bar("2026-12-03T14:30:00Z", 100)];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "1h": hour, "1d": daily },
+      at("2026-12-03T21:30:00Z"),
+    );
+    expect(series["5m"].map((row) => row[5])).toEqual([40, 60]);
+  });
+
+  it("leaves the hour that is still printing, and a bar only modestly above its hour", () => {
+    const hours = [
+      bar("2026-12-01T13:30:00Z", 10_000),
+      bar("2026-12-01T14:30:00Z", 10_000),
+      bar("2026-12-01T15:30:00Z", 10_000),
+    ];
+    const five = [
+      bar("2026-12-01T13:35:00Z", 12_000),
+      bar("2026-12-01T14:35:00Z", 90_000),
+      bar("2026-12-01T15:35:00Z", 90_000),
+    ];
+    const daily = [bar("2026-12-01T14:30:00Z", 100_000)];
+    const series = reconcileEquityVolumes({ "5m": five, "1h": hours, "1d": daily }, at("2026-12-01T16:00:00Z"));
+    expect(series["5m"].map((row) => row[5])).toEqual([12_000, 10_000, 90_000]);
+    expect(series["1h"]).toBe(hours);
+  });
+
+  it("does not treat a zero-volume hour as the parent", () => {
+    const hours = [bar("2026-11-27T16:30:00Z", 3_000_000), bar("2026-11-27T18:00:00Z", 0)];
+    const thirty = [bar("2026-11-27T17:30:00Z", 3_700_000)];
+    const daily = [bar("2026-11-27T14:30:00Z", 20_000_000)];
+    const series = { "30m": thirty, "1h": hours, "1d": daily };
+    expect(reconcileEquityVolumes(series, at("2026-11-27T19:00:00Z"))).toBe(series);
+  });
 });
 
 describe("yahoo retries", () => {
