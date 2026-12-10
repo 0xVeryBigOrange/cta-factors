@@ -321,6 +321,14 @@ export function normalizeYahooBars(rows, interval, regularMarketPrice) {
  * session, so a volume-weighted price inside the day does not move.
  */
 const SESSION_VOLUME_EXCESS = 1.5;
+const HOUR_MS = 60 * 60_000;
+/**
+ * A 5m, 15m, or 30m bar cannot print more than the hour that contains it.
+ * 1.5× leaves ordinary Yahoo mismatches alone. The prints that fail this are
+ * several times the hour, on a range of a few cents.
+ */
+const HOUR_VOLUME_EXCESS = 1.5;
+const CHILD_KEYS = ["5m", "15m", "30m"];
 const VOLUME_KEYS = ["5m", "15m", "30m", "1h"];
 
 function scaleClosedSessions(rows, dailyVolume, interval, now) {
@@ -368,9 +376,114 @@ function scaleClosedSessions(rows, dailyVolume, interval, now) {
   return next ?? rows;
 }
 
-/** Align 5m/15m/30m/1h volume with the daily total. Daily and weekly rows stay. */
-export function reconcileEquityVolumes(series, now = Date.now()) {
-  if (!series || typeof series !== "object") return series;
+function hourParents(rows) {
+  const hours = [];
+  if (!Array.isArray(rows)) return hours;
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    const volume = finiteNumber(row[5]);
+    if (time == null || volume == null || volume <= 0) continue;
+    hours.push({ time, volume });
+  }
+  hours.sort((a, b) => a.time - b.time);
+  return hours;
+}
+
+/** Latest positive-volume hour that has already ended and still contains `time`. */
+function parentHour(hours, time, now) {
+  let lo = 0;
+  let hi = hours.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (hours[mid].time <= time) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  if (found < 0) return null;
+  const hour = hours[found];
+  if (time >= hour.time + HOUR_MS || now < hour.time + HOUR_MS) return null;
+  return hour;
+}
+
+/**
+ * Rewrite a short bar that prints more than 1.5× the hour containing it.
+ * Proportional daily scaling keeps that bar's share, and the day's sum often
+ * stays under 1.5× the daily total, so the print survives. On 2026-12-03 the
+ * AAPL 13:10 5m bar was 18.2M shares against a 2.0M 12:30 hour (8.9×). The
+ * 15m and 30m bars carried the same print; the 1h bar did not. The day's 5m
+ * sum was 1.31× the daily volume, under the session cap.
+ * The bar is set to the volume that hour has left after the other short bars.
+ * An hour that has not ended is left alone, and a zero-volume hour (the
+ * early-close restamp) is not a parent.
+ */
+function trimBarsAboveHour(rows, hours, now) {
+  if (!hours.length || !Array.isArray(rows) || rows.length === 0) return rows;
+  const groups = new Map();
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null) continue;
+    const hour = parentHour(hours, time, now);
+    if (!hour) continue;
+    let group = groups.get(hour);
+    if (!group) {
+      group = { hour, indexes: [] };
+      groups.set(hour, group);
+    }
+    group.indexes.push(index);
+  }
+  let next = null;
+  for (const group of groups.values()) {
+    const limit = group.hour.volume * HOUR_VOLUME_EXCESS;
+    const offending = [];
+    let plausible = 0;
+    for (const index of group.indexes) {
+      const volume = Math.max(0, finiteNumber(rows[index][5]) ?? 0);
+      if (volume > limit) offending.push({ index, volume });
+      else plausible += volume;
+    }
+    if (!offending.length) continue;
+    const residual = Math.max(0, Math.round(group.hour.volume - plausible));
+    const total = offending.reduce((sum, item) => sum + item.volume, 0);
+    if (!next) next = rows.slice();
+    let assigned = 0;
+    offending.forEach((item, ordinal) => {
+      const volume =
+        ordinal === offending.length - 1
+          ? Math.max(0, residual - assigned)
+          : total > 0
+            ? Math.round((residual * item.volume) / total)
+            : 0;
+      assigned += volume;
+      const copy = next[item.index].slice();
+      copy[5] = volume;
+      next[item.index] = copy;
+    });
+  }
+  return next ?? rows;
+}
+
+function trimSeriesToHours(series, now) {
+  const hours = hourParents(series["1h"]);
+  if (!hours.length) return series;
+  let next = null;
+  for (const key of CHILD_KEYS) {
+    const rows = series[key];
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+    const fixed = trimBarsAboveHour(rows, hours, now);
+    if (fixed !== rows) {
+      if (!next) next = { ...series };
+      next[key] = fixed;
+    }
+  }
+  return next ?? series;
+}
+
+function scaleSeriesToDaily(series, now) {
   const daily = series["1d"];
   if (!Array.isArray(daily) || daily.length === 0) return series;
   const dailyVolume = new Map();
@@ -383,16 +496,25 @@ export function reconcileEquityVolumes(series, now = Date.now()) {
     dailyVolume.set(dateKey(parts.year, parts.month, parts.day), volume);
   }
   if (dailyVolume.size === 0) return series;
-  let changed = false;
-  const next = { ...series };
+  let next = null;
   for (const key of VOLUME_KEYS) {
     const rows = series[key];
     if (!Array.isArray(rows) || rows.length === 0) continue;
     const fixed = scaleClosedSessions(rows, dailyVolume, key, now);
     if (fixed !== rows) {
+      if (!next) next = { ...series };
       next[key] = fixed;
-      changed = true;
     }
   }
-  return changed ? next : series;
+  return next ?? series;
+}
+
+/**
+ * Drop impossible short-bar volume, then scale a finished session down to the
+ * daily total. Daily and weekly rows stay. The same object comes back when
+ * nothing changes, so a second pass does not copy the series again.
+ */
+export function reconcileEquityVolumes(series, now = Date.now()) {
+  if (!series || typeof series !== "object") return series;
+  return scaleSeriesToDaily(trimSeriesToHours(series, now), now);
 }
