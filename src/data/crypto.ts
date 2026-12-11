@@ -397,15 +397,64 @@ async function quoteGate(base: string, signal?: AbortSignal): Promise<CryptoQuot
   return asQuote(row?.last, row?.change_percentage, "Gate.io");
 }
 
+async function quoteBitget(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const data = (await fetchJson(`https://api.bitget.com/api/v2/spot/market/tickers?symbol=${base}USDT`, {
+    source: "bitget",
+    gate: gates.bitget,
+    signal,
+    ...sourceHooks("bitget"),
+  })) as { code?: string; data?: Array<{ lastPr?: string; open?: string; change24h?: string }> };
+  if (data.code && data.code !== "00000") return null;
+  const row = data.data?.[0];
+  const last = Number(row?.lastPr);
+  // change24h is a ratio (-0.04381), not a percent. An empty field falls back to the 24h open.
+  const raw = row?.change24h;
+  const ratio = raw == null || raw === "" ? Number.NaN : Number(raw);
+  const change = Number.isFinite(ratio) ? ratio * 100 : percentFromOpen(last, Number(row?.open));
+  return asQuote(last, change, "Bitget");
+}
+
+async function quoteCoinbase(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const data = (await fetchJson(`https://api.exchange.coinbase.com/products/${base}-USD/stats`, {
+    source: "coinbase",
+    gate: gates.coinbase,
+    signal,
+    ...sourceHooks("coinbase"),
+  })) as { last?: string; open?: string };
+  const last = Number(data.last);
+  return asQuote(last, percentFromOpen(last, Number(data.open)), "Coinbase");
+}
+
+async function quoteCoinGecko(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
+  const id = GECKO_IDS[base];
+  if (!id) return null;
+  const data = (await fetchJson(
+    `https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd&include_24hr_change=true`,
+    {
+      source: "coingecko",
+      gate: gates.gecko,
+      signal,
+      rateLimitRetries: 0,
+      ...sourceHooks("coingecko"),
+    },
+  )) as Record<string, { usd?: number; usd_24h_change?: number }>;
+  const row = data?.[id];
+  return asQuote(row?.usd, row?.usd_24h_change, "CoinGecko");
+}
+
 const QUOTE_PROVIDERS: { id: string; fetch: (base: string, signal?: AbortSignal) => Promise<CryptoQuote | null> }[] = [
   { id: "binance", fetch: quoteBinance },
   { id: "okx", fetch: quoteOkx },
   { id: "gate", fetch: quoteGate },
+  { id: "bitget", fetch: quoteBitget },
+  { id: "coinbase", fetch: quoteCoinbase },
+  { id: "coingecko", fetch: quoteCoinGecko },
 ];
 
 /**
- * Last price and 24h change. Same cooldown as the candle chain, so a Binance
- * 451 on klines also skips the ticker. OKX and Gate cover the geo-block.
+ * Last price and 24h change. Same cooldown as the candle chain, so a host
+ * that just failed klines is not asked again. Kraken's ticker open is the
+ * session open, not the price 24 hours ago, so it is not a quote source.
  */
 export async function fetchCryptoQuote(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
   for (const provider of QUOTE_PROVIDERS) {
