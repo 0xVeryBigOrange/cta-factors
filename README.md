@@ -35,7 +35,7 @@ K 线按下面的顺序尝试，谁先返回足够长度且间隔正确的数据
 
 `api.binance.com` 和 `fapi.binance.com` 在部分网络会返回 451，因此没有把它们当作主源。`data-api.binance.vision` 在部分地区也会返回 451。这时 K 线立刻改走下一家，已经排在同一条队列里的请求不再发往 Binance。Bybit 在部分地区也会被拦住，所以没有放进回退链。
 
-最新价和 24 小时涨跌按同样的冷却：Binance 的 24 小时行情、OKX 的 `open24h`、Gate.io 的 `change_percentage`。K 线一旦把 Binance 冷却，报价也不再去撞它。
+最新价和 24 小时涨跌按同样的冷却，在 K 线回退链上继续往下走：Binance 的 24 小时行情、OKX 的 `open24h`、Gate.io 的 `change_percentage`、Bitget 的 `change24h`、Coinbase 的 24 小时统计、CoinGecko 的 `usd_24h_change`。Bitget 这个字段是比率（`-0.04381` 表示 -4.381%），页面乘 100；字段空着时改用 24 小时开盘价。某个代码在 Bitget 上不存在会返回 400，只换下一家，不把 Bitget 冷却掉。Kraken 行情里的开盘价是自然日开盘，不是过去 24 小时的价格，不能拿来算涨跌，所以报价链跳过它。K 线一旦把某个源冷却，报价也不再去撞它。
 
 衍生品只对加密显示，来自 **Gate.io** 的公开合约统计、资金费率历史和标记价 / 指数价。Gate 失败时改用 **Bitget** 的资金费率和账户多空比；Bitget 这条路径没有持仓量历史，持仓量因子会空着。小币如果没有 USDT 永续，整组衍生品为空。
 

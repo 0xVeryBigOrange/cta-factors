@@ -157,14 +157,95 @@ describe("crypto quote fallback", () => {
   });
 
   it("uses Gate after both Binance and OKX are down", async () => {
+    const seen: string[] = [];
     vi.stubGlobal("fetch", (url: string) => {
       const href = String(url);
+      seen.push(href);
       if (href.includes("binance") || href.includes("okx.com")) return Promise.resolve(json({}, 451));
       if (href.includes("gateio")) return Promise.resolve(json([{ last: "20", change_percentage: "-1.5" }]));
       return Promise.resolve(json([]));
     });
     const quote = await fetchCryptoQuote("ETH");
     expect(quote).toMatchObject({ price: 20, changePercent: -1.5, source: "Gate.io" });
+    expect(seen.some((url) => url.includes("bitget") || url.includes("coinbase") || url.includes("coingecko"))).toBe(false);
+  });
+
+  it("turns Bitget's change ratio into a percent after Gate is down", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio")) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget")) {
+        return Promise.resolve(json({ code: "00000", data: [{ lastPr: "47384.46", open: "1", change24h: "-0.04381" }] }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const quote = await fetchCryptoQuote("BTC");
+    expect(quote).toMatchObject({ price: 47384.46, source: "Bitget" });
+    expect(quote?.changePercent).toBeCloseTo(-4.381);
+    expect(seen.some((url) => url.includes("coinbase") || url.includes("coingecko") || url.includes("kraken"))).toBe(false);
+  });
+
+  it("uses the Bitget 24h open when the change ratio is blank", async () => {
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio")) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget")) return Promise.resolve(json({ code: "00000", data: [{ lastPr: "110", open: "100", change24h: "" }] }));
+      return Promise.resolve(json([]));
+    });
+    const quote = await fetchCryptoQuote("ETH");
+    expect(quote).toMatchObject({ price: 110, changePercent: 10, source: "Bitget" });
+  });
+
+  it("keeps trying Bitget for the next symbol after a 400 for a missing pair", async () => {
+    const bitget: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio")) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget")) {
+        bitget.push(href);
+        if (href.includes("NOTACOIN")) return Promise.resolve(json({ code: "40034", msg: "missing" }, 400));
+        return Promise.resolve(json({ code: "00000", data: [{ lastPr: "3", change24h: "0.01" }] }));
+      }
+      if (href.includes("coinbase")) return Promise.resolve(json({ message: "NotFound" }, 404));
+      return Promise.resolve(json({}));
+    });
+    expect(await fetchCryptoQuote("NOTACOIN")).toBeNull();
+    const quote = await fetchCryptoQuote("SOL");
+    expect(quote).toMatchObject({ price: 3, changePercent: 1, source: "Bitget" });
+    expect(bitget).toHaveLength(2);
+  });
+
+  it("uses Coinbase 24h stats when Bitget is down", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio") || href.includes("bitget")) {
+        return Promise.resolve(json({}, 451));
+      }
+      if (href.includes("coinbase")) return Promise.resolve(json({ last: "90", open: "100" }));
+      return Promise.resolve(json([]));
+    });
+    const quote = await fetchCryptoQuote("SOL");
+    expect(quote).toMatchObject({ price: 90, changePercent: -10, source: "Coinbase" });
+    expect(seen.some((url) => url.includes("kraken") || url.includes("coingecko"))).toBe(false);
+  });
+
+  it("reads CoinGecko's 24h change and does not ask Kraken", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("coingecko")) return Promise.resolve(json({ bitcoin: { usd: 47296, usd_24h_change: -4.677 } }));
+      return Promise.resolve(json({}, 451));
+    });
+    const quote = await fetchCryptoQuote("BTC");
+    expect(quote).toMatchObject({ price: 47296, source: "CoinGecko" });
+    expect(quote?.changePercent).toBeCloseTo(-4.677);
+    expect(seen.some((url) => url.includes("kraken"))).toBe(false);
+    expect(seen.some((url) => url.includes("simple/price"))).toBe(true);
   });
 
   it("skips Binance for the quote once klines have cooled it", async () => {
