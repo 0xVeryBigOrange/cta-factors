@@ -289,6 +289,80 @@ function dailyChart(days: number, trailing = false): { prices: number[][]; total
   return { prices, total_volumes };
 }
 
+describe("OKX earlier page", () => {
+  function okxPage(fromIndex: number, count: number): unknown[][] {
+    const start = Date.UTC(2024, 0, 1);
+    const rows = Array.from({ length: count }, (_, index) => {
+      const time = start + (fromIndex + index) * 3_600_000;
+      return [String(time), "100", "110", "90", "105", "12"];
+    });
+    rows.reverse();
+    return rows;
+  }
+
+  it("loads the earlier page when OKX fills the first 300 bars", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("okx.com")) {
+        if (href.includes("after=")) return Promise.resolve(json({ code: "0", data: okxPage(0, 300) }));
+        return Promise.resolve(json({ code: "0", data: okxPage(300, 300) }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("BTC", "1h");
+    const start = Date.UTC(2024, 0, 1);
+    expect(bundle.source).toBe("OKX");
+    expect(bundle.candles).toHaveLength(600);
+    expect(bundle.candles[0].time).toBe(start);
+    expect(bundle.candles[599].time).toBe(start + 599 * 3_600_000);
+    expect(bundle.candles[1].time - bundle.candles[0].time).toBe(3_600_000);
+    expect(seen.filter((url) => url.includes("okx.com"))).toHaveLength(2);
+    expect(seen.some((url) => url.includes(`after=${start + 300 * 3_600_000}`))).toBe(true);
+    expect(seen.some((url) => url.includes("gateio") || url.includes("coingecko"))).toBe(false);
+  });
+
+  it("keeps the newest OKX page when the earlier page is rate limited", async () => {
+    const okx: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("okx.com")) {
+        okx.push(href);
+        if (href.includes("after=")) return Promise.resolve(json({}, 429));
+        return Promise.resolve(json({ code: "0", data: okxPage(0, 300) }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const first = await fetchCryptoCandles("BTC", "1h");
+    expect(first.source).toBe("OKX");
+    expect(first.candles).toHaveLength(300);
+    const second = await fetchCryptoCandles("ETH", "1h");
+    expect(second.source).toBe("OKX");
+    expect(second.candles).toHaveLength(300);
+    expect(okx.filter((url) => url.includes("after="))).toHaveLength(2);
+    expect(okx.filter((url) => !url.includes("after="))).toHaveLength(2);
+  });
+
+  it("does not ask for an earlier page when OKX returns a short series", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("okx.com")) return Promise.resolve(json({ code: "0", data: hourly(240) }));
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("ETH", "1h");
+    expect(bundle.source).toBe("OKX");
+    expect(bundle.candles).toHaveLength(240);
+    expect(seen.filter((url) => url.includes("okx.com"))).toHaveLength(1);
+    expect(seen.some((url) => url.includes("after="))).toBe(false);
+  });
+});
+
 describe("CoinGecko daily fallback", () => {
   it("folds the trailing intraday print into the same UTC day", () => {
     const candles = coinGeckoDailyCandles(dailyChart(3, true).prices, dailyChart(3, true).total_volumes);

@@ -151,21 +151,65 @@ async function fromBinance(base: string, tf: Timeframe, signal?: AbortSignal): P
   );
 }
 
-async function fromOkx(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
-  const url = `https://www.okx.com/api/v5/market/candles?instId=${base}-USDT&bar=${OKX_BAR[tf]}&limit=300`;
-  const data = (await fetchJson(url, { source: "okx", gate: gates.okx, signal, ...sourceHooks("okx") })) as {
-    code?: string;
-    data?: unknown[];
-  };
-  if (data.code && data.code !== "0") return [];
+/** OKX `/market/candles` returns at most this many rows, newest first. */
+const OKX_PAGE_LIMIT = 300;
+
+function parseOkxCandles(data: { code?: string; data?: unknown[] }): { candles: Candle[]; rows: number } {
+  if (data.code && data.code !== "0") return { candles: [], rows: 0 };
   const rows = data.data ?? [];
-  return sortCandles(
-    rows.flatMap((row) => {
-      if (!Array.isArray(row)) return [];
-      const candle = makeCandle(Number(row[0]), row[1], row[2], row[3], row[4], row[5]);
-      return candle ? [candle] : [];
-    }),
-  );
+  return {
+    rows: rows.length,
+    candles: sortCandles(
+      rows.flatMap((row) => {
+        if (!Array.isArray(row)) return [];
+        const candle = makeCandle(Number(row[0]), row[1], row[2], row[3], row[4], row[5]);
+        return candle ? [candle] : [];
+      }),
+    ),
+  };
+}
+
+/** Later candles win, so the latest page keeps the still-forming bar. */
+function mergeCandles(older: Candle[], newer: Candle[]): Candle[] {
+  const byTime = new Map<number, Candle>();
+  for (const candle of older) byTime.set(candle.time, candle);
+  for (const candle of newer) byTime.set(candle.time, candle);
+  return sortCandles([...byTime.values()]);
+}
+
+async function okxPage(
+  base: string,
+  tf: Timeframe,
+  signal: AbortSignal | undefined,
+  after?: number,
+): Promise<{ candles: Candle[]; rows: number }> {
+  const cursor = after == null ? "" : `&after=${after}`;
+  const url = `https://www.okx.com/api/v5/market/candles?instId=${base}-USDT&bar=${OKX_BAR[tf]}&limit=${OKX_PAGE_LIMIT}${cursor}`;
+  // The earlier page is optional. A 429 there must not cool OKX or wait out a retry:
+  // the newest 300 bars are already usable, and CoinGecko is the rate-limited last resort.
+  const data = (await fetchJson(url, {
+    source: "okx",
+    gate: gates.okx,
+    signal,
+    ...(after == null ? sourceHooks("okx") : { rateLimitRetries: 0 }),
+  })) as { code?: string; data?: unknown[] };
+  return parseOkxCandles(data);
+}
+
+async function fromOkx(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
+  const latest = await okxPage(base, tf, signal);
+  if (latest.rows < OKX_PAGE_LIMIT || latest.candles.length === 0) return latest.candles;
+  try {
+    const earlier = await okxPage(base, tf, signal, latest.candles[0].time);
+    if (!earlier.candles.length) return latest.candles;
+    const merged = mergeCandles(earlier.candles, latest.candles);
+    // A bad earlier page must not throw away the newest bars.
+    if (!spacingOk(merged, tf) || merged.length <= latest.candles.length) return latest.candles;
+    return merged;
+  } catch (error) {
+    if (isAbort(error)) throw error;
+    return latest.candles;
+  }
 }
 
 async function fromGate(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
