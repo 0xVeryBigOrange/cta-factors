@@ -26,7 +26,7 @@
 K 线按下面的顺序尝试，谁先返回足够长度且间隔正确的数据就用谁：
 
 1. **Binance 公共行情** `https://data-api.binance.vision`（现货 K 线，响应带 `Access-Control-Allow-Origin: *`，浏览器可直接访问）。K 线来自 Binance 时，实时推送使用 `wss://data-stream.binance.vision`。已经改走其他交易所就不再连接这条推送。连接若 4 秒内没有打开就关掉并改轮询，避免地区限制把页面停在「等待」。
-2. OKX 现货 K 线（会按请求来源回显 CORS）。
+2. OKX 现货 K 线（会按请求来源回显 CORS）。公开接口一次最多 300 根。这一页拿满时再取更早的一页，大约 600 根。Binance 被地区限制时，250 根时序动量和 200 均线才有完整的历史样本。更早那一页如果超时或被限流，就留下第一页，并且不因此冷却 OKX。
 3. Gate.io 现货。
 4. Bitget 现货。
 5. Kraken。
