@@ -16,6 +16,11 @@ export class RequestGate {
 
   constructor(private readonly gapMs: number) {}
 
+  /** Drop the scheduled gap. Tests use this so a long gap does not leak into the next case. */
+  reset(): void {
+    this.nextAt = 0;
+  }
+
   run<T>(task: () => Promise<T>): Promise<T> {
     const run = this.chain.then(async () => {
       const wait = this.nextAt - Date.now();
@@ -31,6 +36,13 @@ export class RequestGate {
   }
 }
 
+/**
+ * Keyless CoinGecko allows about 5 calls a minute on a shared IP.
+ * Calls at 0s, 15s, 30s, 45s and 60s stay inside that rolling window.
+ * A 1.2s gap is about 50 a minute and is what produces the 429s.
+ */
+export const GECKO_GAP_MS = 15_000;
+
 export const gates = {
   binance: new RequestGate(110),
   okx: new RequestGate(150),
@@ -38,7 +50,7 @@ export const gates = {
   bitget: new RequestGate(140),
   kraken: new RequestGate(280),
   coinbase: new RequestGate(180),
-  gecko: new RequestGate(1200),
+  gecko: new RequestGate(GECKO_GAP_MS),
   yahoo: new RequestGate(220),
   tencent: new RequestGate(180),
 };

@@ -10,7 +10,7 @@ vi.mock("./http", async () => {
 });
 
 import { clearCryptoCooldown, coinGeckoDailyCandles, fetchCryptoCandles, fetchCryptoQuote } from "./crypto";
-import { HttpError } from "./http";
+import { gates, HttpError } from "./http";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -415,6 +415,71 @@ describe("CoinGecko daily fallback", () => {
     expect(bundle.candles[0].volume).toBe(0);
     expect(seen.some((url) => url.includes("days=30"))).toBe(true);
     expect(seen.some((url) => url.includes("market_chart"))).toBe(false);
+  });
+
+  it("fetches the daily chart once and reuses it for the week", async () => {
+    let charts = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("market_chart")) {
+        charts += 1;
+        return Promise.resolve(json(dailyChart(21 * 7)));
+      }
+      return Promise.resolve(json([]));
+    });
+    const daily = await fetchCryptoCandles("BTC", "1d");
+    const weekly = await fetchCryptoCandles("BTC", "1w");
+    expect(charts).toBe(1);
+    expect(daily.source).toBe("CoinGecko");
+    expect(weekly.source).toBe("CoinGecko");
+    expect(daily.candles).toHaveLength(21 * 7);
+    expect(weekly.candles).toHaveLength(21);
+    expect(weekly.candles[0].time).toBe(Date.UTC(2024, 0, 1));
+  });
+
+  it("keeps the cached daily chart when a later CoinGecko call is rate limited", async () => {
+    let charts = 0;
+    let ohlc = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("market_chart")) {
+        charts += 1;
+        return Promise.resolve(json(dailyChart(40)));
+      }
+      if (href.includes("/ohlc")) {
+        ohlc += 1;
+        return Promise.resolve(json({ status: { error_code: 429 } }, 429));
+      }
+      return Promise.resolve(json({}, 451));
+    });
+    const first = await fetchCryptoCandles("BTC", "1d");
+    expect(first.candles).toHaveLength(40);
+    gates.gecko.reset();
+    await expect(fetchCryptoCandles("ETH", "4h")).rejects.toBeInstanceOf(HttpError);
+    expect(ohlc).toBe(1);
+    const started = Date.now();
+    const again = await fetchCryptoCandles("BTC", "1d");
+    await expect(fetchCryptoCandles("ETH", "1d")).rejects.toBeInstanceOf(HttpError);
+    expect(again.source).toBe("CoinGecko");
+    expect(again.candles).toHaveLength(40);
+    expect(charts).toBe(1);
+    expect(Date.now() - started).toBeLessThan(3_000);
+  });
+
+  it("reuses a CoinGecko quote for the same coin", async () => {
+    let quotes = 0;
+    vi.stubGlobal("fetch", (url: string) => {
+      if (String(url).includes("coingecko")) {
+        quotes += 1;
+        return Promise.resolve(json({ bitcoin: { usd: 47296, usd_24h_change: -4.677 } }));
+      }
+      return Promise.resolve(json({}, 451));
+    });
+    const first = await fetchCryptoQuote("BTC");
+    const second = await fetchCryptoQuote("BTC");
+    expect(first).toMatchObject({ price: 47296, source: "CoinGecko" });
+    expect(second?.changePercent).toBeCloseTo(-4.677);
+    expect(quotes).toBe(1);
   });
 
   it("builds Monday weekly bars from the daily chart", async () => {
