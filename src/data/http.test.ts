@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchJson, fetchText, HttpError, RequestGate, SKIPPED_STATUS, sourceIsDown } from "./http";
+import { fetchJson, fetchText, GECKO_GAP_MS, HttpError, RequestGate, SKIPPED_STATUS, sourceIsDown } from "./http";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -148,6 +148,29 @@ describe("fetch timeouts", () => {
     });
     expect(calls).toBe(2);
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("spaces CoinGecko calls so a rolling minute stays near five requests", async () => {
+    expect(GECKO_GAP_MS).toBe(15_000);
+    vi.useFakeTimers();
+    try {
+      const gate = new RequestGate(GECKO_GAP_MS);
+      const stamps: number[] = [];
+      const pending = Promise.all([
+        gate.run(async () => {
+          stamps.push(Date.now());
+        }),
+        gate.run(async () => {
+          stamps.push(Date.now());
+        }),
+      ]);
+      await vi.advanceTimersByTimeAsync(GECKO_GAP_MS);
+      await pending;
+      expect(stamps).toHaveLength(2);
+      expect(stamps[1] - stamps[0]).toBeGreaterThanOrEqual(GECKO_GAP_MS);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retries a rate limit once and then reads the body", async () => {

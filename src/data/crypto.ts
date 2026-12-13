@@ -111,8 +111,49 @@ function sourceHooks(id: string): { beforeFetch: () => boolean; onUnavailable: (
   };
 }
 
+/** Daily and weekly bars share one chart. Long enough that a refresh does not fetch it again. */
+const GECKO_CANDLE_TTL_MS = 5 * 60_000;
+/** Shorter than the quote refresh, so the header can move without another burst. */
+const GECKO_QUOTE_TTL_MS = 45_000;
+
+type GeckoEntry = { expires: number; promise: Promise<unknown> };
+
+const geckoCache = new Map<string, GeckoEntry>();
+
 export function clearCryptoCooldown(): void {
   cooldown.clear();
+  geckoCache.clear();
+  gates.gecko.reset();
+}
+
+/**
+ * One CoinGecko URL at a time. A 429 deletes the entry and cools the host;
+ * a later read of a URL that already succeeded returns that body and does not
+ * queue on the 15s gate. A miss while cooled fails immediately.
+ */
+function geckoCached(url: string, signal: AbortSignal | undefined, ttl: number): Promise<unknown> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  const hit = geckoCache.get(url);
+  if (hit && (hit.expires > Date.now() || cooled("coingecko"))) return hit.promise;
+  if (cooled("coingecko")) throw new HttpError("coingecko 已冷却", SKIPPED_STATUS, "coingecko");
+  const promise = fetchJson(url, {
+    source: "coingecko",
+    gate: gates.gecko,
+    signal,
+    rateLimitRetries: 0,
+    ...sourceHooks("coingecko"),
+  });
+  const entry: GeckoEntry = { expires: Date.now() + ttl, promise };
+  geckoCache.set(url, entry);
+  promise.then(
+    () => {
+      entry.expires = Date.now() + ttl;
+    },
+    () => {
+      if (geckoCache.get(url)?.promise === promise) geckoCache.delete(url);
+    },
+  );
+  return promise;
 }
 
 function makeCandle(time: number, open: unknown, high: unknown, low: unknown, close: unknown, volume: unknown): Candle | null {
@@ -329,13 +370,7 @@ async function fromCoinGecko(base: string, tf: Timeframe, signal?: AbortSignal):
   // the daily market chart (about a year) instead.
   if (tf === "4h") {
     const url = `https://api.coingecko.com/api/v3/coins/${id}/ohlc?vs_currency=usd&days=30`;
-    const data = await fetchJson(url, {
-      source: "coingecko",
-      gate: gates.gecko,
-      signal,
-      rateLimitRetries: 0,
-      ...sourceHooks("coingecko"),
-    });
+    const data = await geckoCached(url, signal, GECKO_CANDLE_TTL_MS);
     if (!Array.isArray(data)) return [];
     return sortCandles(
       data.flatMap((row) => {
@@ -346,13 +381,7 @@ async function fromCoinGecko(base: string, tf: Timeframe, signal?: AbortSignal):
     );
   }
   const url = `https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=usd&days=365&interval=daily`;
-  const data = (await fetchJson(url, {
-    source: "coingecko",
-    gate: gates.gecko,
-    signal,
-    rateLimitRetries: 0,
-    ...sourceHooks("coingecko"),
-  })) as {
+  const data = (await geckoCached(url, signal, GECKO_CANDLE_TTL_MS)) as {
     prices?: unknown;
     total_volumes?: unknown;
   };
@@ -375,7 +404,9 @@ export async function fetchCryptoCandles(base: string, tf: Timeframe, signal?: A
   let best: CandleBundle | null = null;
   let lastError: unknown = null;
   for (const provider of PROVIDERS) {
-    if (cooled(provider.id)) continue;
+    // CoinGecko stays in the loop while cooled so a chart fetched before the
+    // 429 can still be reused. A miss returns before the rate-limit gate.
+    if (cooled(provider.id) && provider.id !== "coingecko") continue;
     try {
       const candles = await provider.fetch(base, tf, signal);
       if (candles.length < 20 || !spacingOk(candles, tf)) continue;
@@ -472,15 +503,10 @@ async function quoteCoinbase(base: string, signal?: AbortSignal): Promise<Crypto
 async function quoteCoinGecko(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
   const id = GECKO_IDS[base];
   if (!id) return null;
-  const data = (await fetchJson(
+  const data = (await geckoCached(
     `https://api.coingecko.com/api/v3/simple/price?ids=${id}&vs_currencies=usd&include_24hr_change=true`,
-    {
-      source: "coingecko",
-      gate: gates.gecko,
-      signal,
-      rateLimitRetries: 0,
-      ...sourceHooks("coingecko"),
-    },
+    signal,
+    GECKO_QUOTE_TTL_MS,
   )) as Record<string, { usd?: number; usd_24h_change?: number }>;
   const row = data?.[id];
   return asQuote(row?.usd, row?.usd_24h_change, "CoinGecko");
@@ -502,7 +528,7 @@ const QUOTE_PROVIDERS: { id: string; fetch: (base: string, signal?: AbortSignal)
  */
 export async function fetchCryptoQuote(base: string, signal?: AbortSignal): Promise<CryptoQuote | null> {
   for (const provider of QUOTE_PROVIDERS) {
-    if (cooled(provider.id)) continue;
+    if (cooled(provider.id) && provider.id !== "coingecko") continue;
     try {
       const quote = await provider.fetch(base, signal);
       if (quote) return quote;
