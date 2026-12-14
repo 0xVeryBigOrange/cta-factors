@@ -19,8 +19,11 @@ const OKX_BAR: Record<Timeframe, string> = {
   "30m": "30m",
   "1h": "1H",
   "4h": "4H",
-  "1d": "1D",
-  "1w": "1W",
+  // 1D / 1W open at 00:00 UTC+8. Binance, Gate, and Coinbase open the UTC day
+  // and the Monday week at 00:00 UTC. 1Dutc / 1Wutc keep that boundary when
+  // Binance is blocked, so daily and weekly factors are not shifted by 8 hours.
+  "1d": "1Dutc",
+  "1w": "1Wutc",
 };
 
 const GATE_INTERVAL: Record<Timeframe, string> = {
@@ -39,8 +42,9 @@ const BITGET_GRANULARITY: Record<Timeframe, string> = {
   "30m": "30min",
   "1h": "1h",
   "4h": "4h",
-  "1d": "1day",
-  "1w": "1week",
+  // Same UTC session as OKX 1Dutc / 1Wutc. 1day / 1week open at 00:00 UTC+8.
+  "1d": "1Dutc",
+  "1w": "1Wutc",
 };
 
 const KRAKEN_INTERVAL: Record<Timeframe, number> = {

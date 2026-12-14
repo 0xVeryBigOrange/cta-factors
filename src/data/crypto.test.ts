@@ -289,6 +289,66 @@ function dailyChart(days: number, trailing = false): { prices: number[][]; total
   return { prices, total_volumes };
 }
 
+describe("UTC session bars", () => {
+  function stepped(count: number, step: number): unknown[][] {
+    const start = Date.UTC(2024, 0, 1);
+    return Array.from({ length: count }, (_, index) => [String(start + index * step), "100", "110", "90", "105", "12"]);
+  }
+
+  it("asks OKX for UTC-open daily and weekly bars, and leaves the hourly bar alone", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("bar=1Dutc")) return Promise.resolve(json({ code: "0", data: stepped(250, 86_400_000) }));
+      if (href.includes("bar=1Wutc")) return Promise.resolve(json({ code: "0", data: stepped(250, 7 * 86_400_000) }));
+      if (href.includes("bar=1H")) return Promise.resolve(json({ code: "0", data: hourly(240) }));
+      return Promise.resolve(json([]));
+    });
+
+    const daily = await fetchCryptoCandles("BTC", "1d");
+    const weekly = await fetchCryptoCandles("ETH", "1w");
+    const hour = await fetchCryptoCandles("SOL", "1h");
+    const okx = seen.filter((url) => url.includes("okx.com"));
+
+    expect(daily.source).toBe("OKX");
+    expect(weekly.source).toBe("OKX");
+    expect(hour.source).toBe("OKX");
+    expect(okx.some((url) => url.includes("bar=1Dutc"))).toBe(true);
+    expect(okx.some((url) => url.includes("bar=1Wutc"))).toBe(true);
+    expect(okx.some((url) => url.includes("bar=1H&"))).toBe(true);
+    expect(okx.some((url) => url.includes("bar=1D&") || url.includes("bar=1W&"))).toBe(false);
+  });
+
+  it("asks Bitget for UTC-open daily and weekly bars when earlier venues are empty", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget.com") && href.includes("granularity=1Dutc")) {
+        return Promise.resolve(json({ code: "00000", data: stepped(250, 86_400_000) }));
+      }
+      if (href.includes("bitget.com") && href.includes("granularity=1Wutc")) {
+        return Promise.resolve(json({ code: "00000", data: stepped(250, 7 * 86_400_000) }));
+      }
+      if (href.includes("okx.com")) return Promise.resolve(json({ code: "0", data: [] }));
+      return Promise.resolve(json([]));
+    });
+
+    const daily = await fetchCryptoCandles("BTC", "1d");
+    const weekly = await fetchCryptoCandles("ETH", "1w");
+    const bitget = seen.filter((url) => url.includes("bitget.com"));
+
+    expect(daily.source).toBe("Bitget");
+    expect(weekly.source).toBe("Bitget");
+    expect(bitget.some((url) => url.includes("granularity=1Dutc"))).toBe(true);
+    expect(bitget.some((url) => url.includes("granularity=1Wutc"))).toBe(true);
+    expect(bitget.some((url) => url.includes("granularity=1day") || url.includes("granularity=1week"))).toBe(false);
+  });
+});
+
 describe("OKX earlier page", () => {
   function okxPage(fromIndex: number, count: number): unknown[][] {
     const start = Date.UTC(2024, 0, 1);
