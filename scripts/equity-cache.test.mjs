@@ -368,6 +368,116 @@ describe("session volume", () => {
     const series = { "30m": thirty, "1h": hours, "1d": daily };
     expect(reconcileEquityVolumes(series, at("2026-11-27T19:00:00Z"))).toBe(series);
   });
+
+  it("fills a finished hour Yahoo left at zero from the 30-minute bars inside it", () => {
+    const hours = [
+      bar("2026-12-01T14:30:00Z", 5_000_000),
+      bar("2026-12-01T15:30:00Z", 0),
+      bar("2026-12-01T16:30:00Z", 4_000_000),
+    ];
+    const thirty = [
+      bar("2026-12-01T14:30:00Z", 3_000_000),
+      bar("2026-12-01T15:00:00Z", 2_000_000),
+      bar("2026-12-01T15:30:00Z", 1_200_000),
+      bar("2026-12-01T16:00:00Z", 800_000),
+      bar("2026-12-01T16:30:00Z", 2_500_000),
+      bar("2026-12-01T17:00:00Z", 1_500_000),
+    ];
+    const daily = [bar("2026-12-01T14:30:00Z", 40_000_000)];
+    const now = at("2026-12-01T21:30:00Z");
+    const series = reconcileEquityVolumes({ "30m": thirty, "1h": hours, "1d": daily }, now);
+    expect(series["1h"].map((row) => row[5])).toEqual([5_000_000, 2_000_000, 4_000_000]);
+    expect(series["1h"][1].slice(0, 5)).toEqual(hours[1].slice(0, 5));
+    expect(series["1h"][0]).toBe(hours[0]);
+    expect(series["30m"]).toBe(thirty);
+    expect(series["1d"]).toBe(daily);
+    expect(reconcileEquityVolumes(series, now)["1h"]).toBe(series["1h"]);
+  });
+
+  it("waits until the hour ends, and does not fill from a partial child grid", () => {
+    const hours = [bar("2026-12-01T15:30:00Z", 0)];
+    const thirty = [bar("2026-12-01T15:30:00Z", 1_200_000), bar("2026-12-01T16:00:00Z", 800_000)];
+    const daily = [bar("2026-12-01T14:30:00Z", 40_000_000)];
+    const open = { "30m": thirty, "1h": hours, "1d": daily };
+    expect(reconcileEquityVolumes(open, at("2026-12-01T16:00:00Z"))).toBe(open);
+    const partial = {
+      "30m": [bar("2026-12-01T15:30:00Z", 1_200_000)],
+      "15m": [bar("2026-12-01T15:30:00Z", 400_000), bar("2026-12-01T15:45:00Z", 400_000)],
+      "1h": [bar("2026-12-01T15:30:00Z", 0)],
+      "1d": daily,
+    };
+    expect(reconcileEquityVolumes(partial, at("2026-12-01T21:30:00Z"))).toBe(partial);
+  });
+
+  it("leaves a zero hour empty when filling it would push the day over the daily cap", () => {
+    const hours = [
+      bar("2026-12-01T14:30:00Z", 1_000),
+      bar("2026-12-01T15:30:00Z", 0),
+      bar("2026-12-01T16:30:00Z", 0),
+    ];
+    const thirty = [
+      bar("2026-12-01T15:30:00Z", 200),
+      bar("2026-12-01T16:00:00Z", 200),
+      bar("2026-12-01T16:30:00Z", 200),
+      bar("2026-12-01T17:00:00Z", 200),
+    ];
+    const daily = [bar("2026-12-01T14:30:00Z", 1_000)];
+    const series = reconcileEquityVolumes(
+      { "1h": hours, "30m": thirty, "1d": daily },
+      at("2026-12-01T21:30:00Z"),
+    );
+    expect(series["1h"].map((row) => row[5])).toEqual([1_000, 400, 0]);
+    expect(series["1h"][0]).toBe(hours[0]);
+    expect(series["1h"][2]).toBe(hours[2]);
+    expect(series["30m"]).toBe(thirty);
+    expect(reconcileEquityVolumes(series, at("2026-12-01T21:30:00Z"))["1h"]).toBe(series["1h"]);
+  });
+
+  it("leaves the 13:00 early-close stamp at zero when a bar is stamped on the close", () => {
+    const hours = [bar("2026-11-27T18:00:00Z", 0)];
+    const thirty = [bar("2026-11-27T18:00:00Z", 500_000)];
+    const series = { "1h": hours, "30m": thirty, "1d": [bar("2026-11-27T14:30:00Z", 20_000_000)] };
+    expect(reconcileEquityVolumes(series, at("2026-11-27T19:00:00Z"))).toBe(series);
+  });
+
+  it("uses 15-minute bars when a 30-minute slot is missing", () => {
+    const hours = [bar("2026-12-01T15:30:00Z", 0), bar("2026-12-01T16:30:00Z", 900)];
+    const fifteen = [
+      bar("2026-12-01T15:30:00Z", 100),
+      bar("2026-12-01T15:45:00Z", 200),
+      bar("2026-12-01T16:00:00Z", 300),
+      bar("2026-12-01T16:15:00Z", 400),
+    ];
+    const daily = [bar("2026-12-01T14:30:00Z", 40_000_000)];
+    const series = reconcileEquityVolumes(
+      { "30m": [bar("2026-12-01T15:30:00Z", 1_200_000)], "15m": fifteen, "1h": hours, "1d": daily },
+      at("2026-12-01T21:30:00Z"),
+    );
+    expect(series["1h"].map((row) => row[5])).toEqual([1_000, 900]);
+    expect(series["15m"]).toBe(fifteen);
+    expect(series["1h"][1]).toBe(hours[1]);
+  });
+
+  it("fills the 15:30 hour from its single pre-close bar, including in daylight time", () => {
+    const winter = reconcileEquityVolumes(
+      {
+        "1h": [bar("2026-12-01T20:30:00Z", 0)],
+        "30m": [bar("2026-12-01T20:30:00Z", 7_000_000)],
+        "1d": [bar("2026-12-01T14:30:00Z", 40_000_000)],
+      },
+      at("2026-12-01T22:00:00Z"),
+    );
+    expect(winter["1h"][0][5]).toBe(7_000_000);
+    const summer = reconcileEquityVolumes(
+      {
+        "1h": [bar("2026-06-15T19:30:00Z", 0)],
+        "30m": [bar("2026-06-15T19:30:00Z", 6_000_000)],
+        "1d": [bar("2026-06-15T13:30:00Z", 40_000_000)],
+      },
+      at("2026-06-15T21:00:00Z"),
+    );
+    expect(summer["1h"][0][5]).toBe(6_000_000);
+  });
 });
 
 describe("yahoo retries", () => {
