@@ -509,12 +509,128 @@ function scaleSeriesToDaily(series, now) {
   return next ?? series;
 }
 
+const CHILD_VOLUME_KEYS = ["30m", "15m", "5m"];
+
+function childStepMs(key) {
+  if (key === "30m") return 30 * 60_000;
+  if (key === "15m") return 15 * 60_000;
+  if (key === "5m") return 5 * 60_000;
+  return 0;
+}
+
 /**
- * Drop impossible short-bar volume, then scale a finished session down to the
- * daily total. Daily and weekly rows stay. The same object comes back when
- * nothing changes, so a second pass does not copy the series again.
+ * How many child bars belong in a cash hour. The 15:30 hour ends at 16:00, so
+ * it holds one 30-minute bar, not two. A 13:00 early-close stamp opens on the
+ * close itself and holds none.
+ */
+function expectedChildCount(openMinute, closeMinute, stepMs) {
+  const stepMin = stepMs / 60_000;
+  if (!(stepMin > 0)) return 0;
+  let count = 0;
+  for (let minute = openMinute; minute < openMinute + 60; minute += stepMin) {
+    if (closeMinute != null && minute >= closeMinute) break;
+    count += 1;
+  }
+  return count;
+}
+
+/** Sum of a complete child series inside [hour, hour + 1h). Null when the grid is short or empty. */
+function volumeFromChildren(series, hourTime) {
+  const wall = nyParts(hourTime);
+  const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
+  for (const key of CHILD_VOLUME_KEYS) {
+    const step = childStepMs(key);
+    const expected = expectedChildCount(wall.minutes, closeMinute, step);
+    if (expected <= 0) return null;
+    const rows = series[key];
+    if (!Array.isArray(rows)) continue;
+    let sum = 0;
+    let count = 0;
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      const time = finiteNumber(row[0]);
+      if (time == null || time < hourTime || time >= hourTime + HOUR_MS) continue;
+      count += 1;
+      sum += Math.max(0, finiteNumber(row[5]) ?? 0);
+    }
+    if (count < expected || !(sum > 0)) continue;
+    return Math.round(sum);
+  }
+  return null;
+}
+
+function dailyVolumeByDate(series) {
+  const dailyVolume = new Map();
+  const daily = series["1d"];
+  if (!Array.isArray(daily)) return dailyVolume;
+  for (const row of daily) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    const volume = finiteNumber(row[5]);
+    if (time == null || volume == null || !(volume > 0)) continue;
+    const parts = nyParts(time);
+    dailyVolume.set(dateKey(parts.year, parts.month, parts.day), volume);
+  }
+  return dailyVolume;
+}
+
+/**
+ * Yahoo sometimes stores a finished hour at volume 0 while the 30-minute bars
+ * inside it are normal. On 2026-12-11 the NVDA 09:30 hour was 0 and the two
+ * 30-minute bars summed to 72.4M, which is what the other hours match.
+ * The early-close bar stamped at 13:00 has no child bars and stays 0, so it
+ * is still not a parent. An hour that has not ended is left alone.
+ * Filling happens after the daily scale. A restore that would push that day's
+ * hour sum over 1.5× the daily total is skipped: on 2026-11-16 the NVDA 13:30
+ * hour was 16.8M short, and adding it would have taken the day from 1.49× to
+ * 1.54× and scaled every other hour.
+ */
+function fillZeroHourVolume(series, now) {
+  const hours = series["1h"];
+  if (!Array.isArray(hours) || hours.length === 0) return series;
+  const dailyVolume = dailyVolumeByDate(series);
+  const used = new Map();
+  for (const row of hours) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null) continue;
+    const parts = nyParts(time);
+    const key = dateKey(parts.year, parts.month, parts.day);
+    used.set(key, (used.get(key) ?? 0) + Math.max(0, finiteNumber(row[5]) ?? 0));
+  }
+  let next = null;
+  for (let index = 0; index < hours.length; index += 1) {
+    const row = hours[index];
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    const volume = finiteNumber(row[5]);
+    if (time == null || volume == null || volume > 0) continue;
+    if (now < time + HOUR_MS) continue;
+    const restored = volumeFromChildren(series, time);
+    if (restored == null) continue;
+    const parts = nyParts(time);
+    const key = dateKey(parts.year, parts.month, parts.day);
+    const official = dailyVolume.get(key);
+    const usedNow = used.get(key) ?? 0;
+    if (official > 0 && usedNow + restored > official * SESSION_VOLUME_EXCESS) continue;
+    used.set(key, usedNow + restored);
+    if (!next) next = hours.slice();
+    const copy = row.slice();
+    copy[5] = restored;
+    next[index] = copy;
+  }
+  if (!next) return series;
+  return { ...series, "1h": next };
+}
+
+/**
+ * Drop impossible short-bar volume, scale a finished session down to the
+ * daily total, then restore a finished hour whose volume Yahoo left at 0.
+ * The restore runs last and refuses a day it would push over the daily cap,
+ * so a second pass does not scale the bars the first pass just wrote.
+ * Daily and weekly rows stay. The same object comes back when nothing changes.
  */
 export function reconcileEquityVolumes(series, now = Date.now()) {
   if (!series || typeof series !== "object") return series;
-  return scaleSeriesToDaily(trimSeriesToHours(series, now), now);
+  return fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(series, now), now), now);
 }
