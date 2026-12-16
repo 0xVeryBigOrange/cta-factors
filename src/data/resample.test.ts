@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resample, resampleUsCashSession } from "./resample";
-import { equityQuoteIds, fetchTencentQuotes, parseTencentKlines, parseTencentQuote, symbolForTencentQuote, tencentQuoteCode } from "./tencent";
+import { equityQuoteIds, fetchTencentQuotes, parseTencentKlines, parseTencentQuote, parseTencentUsMinutes, symbolForTencentQuote, tencentQuoteCode } from "./tencent";
 import type { Candle } from "../types";
 
 function hour(time: number, close: number, volume = 10): Candle {
@@ -127,6 +127,26 @@ describe("US cash-session 4h bars", () => {
 describe("tencent parsers", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("reads the US minute tape as New York minutes and cumulative volume", () => {
+    expect(
+      parseTencentUsMinutes(
+        {
+          data: {
+            "usAAPL.OQ": { data: { date: "20261215", data: ["0930 331.93 329356", "1600 327.68 39990611", "bad"] } },
+          },
+        },
+        "usAAPL.OQ",
+      ),
+    ).toEqual({
+      date: "20261215",
+      minutes: [
+        { minute: 9 * 60 + 30, price: 331.93, volume: 329356 },
+        { minute: 16 * 60, price: 327.68, volume: 39990611 },
+      ],
+    });
+    expect(parseTencentUsMinutes({ data: { "usAAPL.OQ": { data: { date: "", data: ["0930 1 1"] } } } }, "usAAPL.OQ")).toBeNull();
   });
 
   it("strips the venue suffix the quote host rejects", () => {

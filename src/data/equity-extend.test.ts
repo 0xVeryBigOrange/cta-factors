@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Candle } from "../types";
-import { appendMissingSessions } from "./equity-extend";
+import { appendMissingHours, appendMissingSessions, hoursFromTencentMinutes } from "./equity-extend";
 
 function bar(time: string, open: number, high: number, low: number, close: number, volume: number): Candle {
   return { time: Date.parse(time), open, high, low, close, volume };
@@ -136,6 +136,18 @@ describe("append missing equity sessions", () => {
     expect(closed.weekly[0].volume).toBe(62_214_900 + 38_480_745);
   });
 
+  it("keeps the anchor when the closed session is already on the cache", () => {
+    const patched = appendMissingSessions(daily, weekly, overlap, Date.parse("2026-12-02T04:00:00Z"));
+    expect(patched.added).toEqual([]);
+    expect(patched.anchored).toBe(true);
+  });
+
+  it("does not anchor when the overlap close is on a different adjustment", () => {
+    const drifted = tencent("2026-11-30", 359.05, 359.44, 352.11, 354 * 1.016, 62_214_900);
+    const patched = appendMissingSessions(daily, weekly, [drifted, overlap[1]], Date.parse("2026-12-02T04:00:00Z"));
+    expect(patched.anchored).toBe(false);
+  });
+
   it("does not append a holiday that Tencent happens to print", () => {
     const christmasEve = [
       bar("2026-12-23T14:30:00Z", 100, 101, 99, 100, 10),
@@ -148,5 +160,121 @@ describe("append missing equity sessions", () => {
     ];
     const patched = appendMissingSessions(christmasEve, [], additions, Date.parse("2026-12-26T18:00:00Z"));
     expect(patched.added).toEqual([]);
+    expect(patched.anchored).toBe(true);
+  });
+});
+
+function prints(from: number, to: number, priceAt: (minute: number) => number, volumeAt: (minute: number) => number) {
+  const rows = [];
+  for (let minute = from; minute <= to; minute += 1) {
+    rows.push({ minute, price: priceAt(minute), volume: volumeAt(minute) });
+  }
+  return rows;
+}
+
+describe("tencent minute hours", () => {
+  const open = 9 * 60 + 30;
+  const close = 16 * 60;
+
+  it("builds cash hours and folds the closing print into the last hour", () => {
+    const rows = prints(open, close, (minute) => 100 + (minute - open) * 0.01, (minute) => (minute - open + 1) * 1000);
+    rows.push({ minute: 8 * 60, price: 90, volume: 1 });
+    const hours = hoursFromTencentMinutes("20261215", rows);
+    expect(hours).toHaveLength(7);
+    expect(hours[0].time).toBe(Date.parse("2026-12-15T14:30:00Z"));
+    expect(hours[0].open).toBeCloseTo(100);
+    expect(hours[0].volume).toBe(60 * 1000);
+    expect(hours[6].time).toBe(Date.parse("2026-12-15T20:30:00Z"));
+    expect(hours[6].close).toBeCloseTo(100 + (close - open) * 0.01);
+    expect(hours[6].volume).toBe((close - open + 1) * 1000 - 6 * 60 * 1000);
+  });
+
+  it("stamps a summer session in daylight time and drops a thin hour", () => {
+    const rows = prints(open, open + 59, () => 10, (minute) => (minute - open + 1) * 10);
+    rows.push(...prints(open + 120, open + 129, () => 11, () => 10_000));
+    const hours = hoursFromTencentMinutes("20260615", rows);
+    expect(hours.map((bar) => bar.time)).toEqual([Date.parse("2026-06-15T13:30:00Z")]);
+  });
+
+  it("returns nothing for a holiday", () => {
+    const rows = prints(open, close, () => 10, (minute) => minute);
+    expect(hoursFromTencentMinutes("20261225", rows)).toEqual([]);
+  });
+});
+
+describe("append missing equity hours", () => {
+  const fetchedAt = Date.parse("2026-12-15T16:48:00Z");
+  const yahoo = [
+    bar("2026-12-15T14:30:00Z", 332.21, 333.37, 328.96, 329.08, 7_623_353),
+    bar("2026-12-15T15:30:00Z", 329.05, 330.95, 328.49, 330.61, 12_886_750),
+    bar("2026-12-15T16:30:00Z", 330.59, 331.45, 329.63, 329.78, 948_755),
+  ];
+  const tape = [
+    bar("2026-12-15T14:30:00Z", 331.93, 333.02, 329.21, 329.21, 7_536_862),
+    bar("2026-12-15T15:30:00Z", 329.08, 330.81, 328.51, 330.55, 4_456_030),
+    bar("2026-12-15T16:30:00Z", 330.61, 331.34, 329.07, 329.07, 2_660_670),
+    bar("2026-12-15T17:30:00Z", 329.09, 330.71, 328.64, 329.14, 2_527_085),
+    bar("2026-12-15T18:30:00Z", 329.05, 330.57, 328.14, 330.05, 2_891_564),
+    bar("2026-12-15T19:30:00Z", 330.02, 330.19, 329.58, 329.8, 2_697_285),
+    bar("2026-12-15T20:30:00Z", 329.7, 329.9, 327.68, 327.68, 17_221_115),
+  ];
+
+  it("revises the partial tail and appends hours that have already ended", () => {
+    const patched = appendMissingHours(yahoo, tape, Date.parse("2026-12-16T01:15:00Z"), fetchedAt, true);
+    expect(patched.added).toEqual([
+      "2026-12-15T16:30:00.000Z",
+      "2026-12-15T17:30:00.000Z",
+      "2026-12-15T18:30:00.000Z",
+      "2026-12-15T19:30:00.000Z",
+      "2026-12-15T20:30:00.000Z",
+    ]);
+    expect(patched.hourly[0].close).toBeCloseTo(329.08);
+    expect(patched.hourly[0].high).toBeCloseTo(333.37);
+    expect(patched.hourly[1].volume).toBe(12_886_750);
+    expect(patched.hourly[2].close).toBeCloseTo(329.07);
+    expect(patched.hourly[2].volume).toBe(2_660_670);
+    expect(patched.hourly[6].close).toBeCloseTo(327.68);
+    expect(yahoo[2].close).toBeCloseTo(329.78);
+  });
+
+  it("leaves the tail alone until that hour has ended", () => {
+    const patched = appendMissingHours(yahoo, tape, Date.parse("2026-12-15T17:00:00Z"), fetchedAt, true);
+    expect(patched.added).toEqual([]);
+    expect(patched.hourly[2].close).toBeCloseTo(329.78);
+  });
+
+  it("appends the next finished hour without touching the one still printing", () => {
+    const patched = appendMissingHours(yahoo, tape, Date.parse("2026-12-15T18:00:00Z"), fetchedAt, true);
+    expect(patched.added).toEqual(["2026-12-15T16:30:00.000Z"]);
+    expect(patched.hourly).toHaveLength(3);
+  });
+
+  it("refuses the tape when a finished overlap hour is on another adjustment", () => {
+    const drifted = { ...tape[1], close: tape[1].close * 1.02 };
+    const patched = appendMissingHours(yahoo, [tape[0], drifted, ...tape.slice(2)], Date.parse("2026-12-16T01:15:00Z"), fetchedAt, true);
+    expect(patched.added).toEqual([]);
+    expect(patched.hourly).toHaveLength(3);
+  });
+
+  it("appends a session the cache does not overlap once the daily anchor is trusted", () => {
+    const previous = [bar("2026-12-14T20:30:00.000Z", 331.61, 333.63, 331.3, 332.6, 5_981_088)];
+    const trusted = appendMissingHours(previous, tape, Date.parse("2026-12-16T01:15:00Z"), Date.parse("2026-12-14T22:35:00Z"), true);
+    expect(trusted.hourly).toHaveLength(8);
+    expect(trusted.hourly[1].time).toBe(Date.parse("2026-12-15T14:30:00Z"));
+    const refused = appendMissingHours(previous, tape, Date.parse("2026-12-16T01:15:00Z"), Date.parse("2026-12-14T22:35:00Z"), false);
+    expect(refused.added).toEqual([]);
+    expect(refused.hourly).toHaveLength(1);
+  });
+
+  it("does not revise a tail that was already complete at fetch time", () => {
+    const again = appendMissingHours(
+      tape,
+      tape,
+      Date.parse("2026-12-16T02:00:00Z"),
+      Date.parse("2026-12-16T01:20:00Z"),
+      true,
+    );
+    expect(again.added).toEqual([]);
+    expect(again.hourly[0]).toBe(tape[0]);
   });
 });

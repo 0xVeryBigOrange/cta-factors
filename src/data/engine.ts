@@ -16,8 +16,8 @@ import {
 import { isAbort } from "./http";
 import { resampleUsCashSession } from "./resample";
 import { displayName, tencentPreset } from "./symbols";
-import { PATCHED_EQUITY_SOURCE, appendMissingSessions } from "./equity-extend";
-import { equityQuoteIds, fetchTencentKlines, fetchTencentQuotes, resolveTencentCode, symbolForTencentQuote } from "./tencent";
+import { PATCHED_EQUITY_SOURCE, appendMissingHours, appendMissingSessions, hoursFromTencentMinutes } from "./equity-extend";
+import { equityQuoteIds, fetchTencentKlines, fetchTencentQuotes, fetchTencentUsMinutes, resolveTencentCode, symbolForTencentQuote } from "./tencent";
 
 const TTL: Record<Timeframe, number> = {
   "5m": 20_000,
@@ -420,10 +420,11 @@ class Engine {
 
   /**
    * The published Yahoo file can miss a session when GitHub drops the hourly
-   * schedule. Tencent's daily bars are readable from the browser, so a missing
-   * or still-partial cash session is filled from there. Called again on the
-   * stock reload so a patch taken before the close can be revised after it.
-   * Intraday bars stay on the published cache.
+   * schedule. Tencent's daily bars fill a missing or still-partial cash session.
+   * Once that anchor matches, the same host's minute tape fills 1h bars that
+   * have already ended, and 4h is rebuilt from them. 5m to 30m stay on the cache.
+   * Called again on the stock reload so a patch taken before the close can be
+   * revised after it.
    */
   private async extendStockDaily(item: WatchItem, signal: AbortSignal): Promise<boolean> {
     const dailyKey = seriesKey(item, "1d");
@@ -453,50 +454,110 @@ class Engine {
         days,
         Date.now(),
       );
-      if (!patched.added.length) return true;
-      const updatedAt = Date.now();
-      const last = patched.daily[patched.daily.length - 1];
-      this.series = {
-        ...this.series,
-        [dailyKey]: {
-          ...current,
-          candles: patched.daily,
-          source: PATCHED_EQUITY_SOURCE,
-          updatedAt,
-          asOf: last?.time,
-          cacheFetchedAt: updatedAt,
-        },
-        [weekKey]: {
-          status: "ready",
-          candles: patched.weekly,
-          source: PATCHED_EQUITY_SOURCE,
-          updatedAt,
-          asOf: patched.weekly.at(-1)?.time,
-          cacheFetchedAt: updatedAt,
-        },
-      };
-      const quoteKey = itemKey(item);
-      const quote = this.quotes[quoteKey];
-      const cacheStamp = before.cacheFetchedAt ?? 0;
-      if (last && quote && (quote.updatedAt ?? 0) <= cacheStamp + 1_000) {
-        const prev = patched.daily.length > 1 ? patched.daily[patched.daily.length - 2] : undefined;
-        this.quotes = {
-          ...this.quotes,
-          [quoteKey]: {
-            ...quote,
-            price: last.close,
-            changePercent: prev && prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : quote.changePercent,
-            source: "腾讯行情",
+      if (patched.added.length) {
+        const updatedAt = Date.now();
+        const last = patched.daily[patched.daily.length - 1];
+        this.series = {
+          ...this.series,
+          [dailyKey]: {
+            ...current,
+            candles: patched.daily,
+            source: PATCHED_EQUITY_SOURCE,
             updatedAt,
+            asOf: last?.time,
+            cacheFetchedAt: updatedAt,
+          },
+          [weekKey]: {
+            status: "ready",
+            candles: patched.weekly,
+            source: PATCHED_EQUITY_SOURCE,
+            updatedAt,
+            asOf: patched.weekly.at(-1)?.time,
+            cacheFetchedAt: updatedAt,
           },
         };
+        const quoteKey = itemKey(item);
+        const quote = this.quotes[quoteKey];
+        const cacheStamp = before.cacheFetchedAt ?? 0;
+        if (last && quote && (quote.updatedAt ?? 0) <= cacheStamp + 1_000) {
+          const prev = patched.daily.length > 1 ? patched.daily[patched.daily.length - 2] : undefined;
+          this.quotes = {
+            ...this.quotes,
+            [quoteKey]: {
+              ...quote,
+              price: last.close,
+              changePercent: prev && prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : quote.changePercent,
+              source: "腾讯行情",
+              updatedAt,
+            },
+          };
+        }
+        this.commit();
       }
-      this.commit();
+      if (!patched.anchored || signal.aborted || !this.hasItem(item)) return true;
+      try {
+        await this.patchStockHours(item, code, signal);
+      } catch (error) {
+        if (isAbort(error) || patched.added.length) return true;
+        return false;
+      }
       return true;
     } catch (error) {
       if (isAbort(error)) return true;
       return false;
     }
+  }
+
+  /** Fill completed 1h bars from Tencent's minute tape and rebuild the 4h session. */
+  private async patchStockHours(item: WatchItem, code: string, signal: AbortSignal): Promise<void> {
+    const hourKey = seriesKey(item, "1h");
+    const before = this.series[hourKey];
+    if (before?.status !== "ready" || !before.source?.includes("Yahoo Finance") || !before.candles.length) return;
+    const tape = await fetchTencentUsMinutes(code, signal);
+    if (signal.aborted || !this.hasItem(item) || !tape) return;
+    const current = this.series[hourKey];
+    if (
+      !current ||
+      current.status !== "ready" ||
+      current.updatedAt !== before.updatedAt ||
+      current.cacheFetchedAt !== before.cacheFetchedAt
+    ) {
+      return;
+    }
+    const patched = appendMissingHours(
+      current.candles,
+      hoursFromTencentMinutes(tape.date, tape.minutes),
+      Date.now(),
+      current.cacheFetchedAt ?? 0,
+      true,
+    );
+    if (!patched.added.length) return;
+    const fourKey = seriesKey(item, "4h");
+    const fourHour = resampleUsCashSession(patched.hourly);
+    const updatedAt = Date.now();
+    const four = this.series[fourKey];
+    this.series = {
+      ...this.series,
+      [hourKey]: {
+        ...current,
+        candles: patched.hourly,
+        source: PATCHED_EQUITY_SOURCE,
+        updatedAt,
+        asOf: patched.hourly.at(-1)?.time,
+        cacheFetchedAt: updatedAt,
+      },
+      [fourKey]: fourHour.length
+        ? {
+            status: "ready",
+            candles: fourHour,
+            source: four?.source?.includes("聚合") ? four.source : "Yahoo Finance · 纽约时段聚合",
+            updatedAt,
+            asOf: fourHour.at(-1)?.time,
+            cacheFetchedAt: updatedAt,
+          }
+        : { status: "empty", candles: [], final: true, error: "缺少 1 小时 K 线，无法聚合 4 小时", updatedAt },
+    };
+    this.commit();
   }
 
   private async loadDevYahoo(item: WatchItem, signal: AbortSignal): Promise<boolean> {
