@@ -177,7 +177,38 @@ describe("yahoo cache status", () => {
     expect(status?.stale).toBe(true);
     expect(status?.mixed).toBe(true);
     expect(status?.message).toContain("日线已补到");
+    expect(status?.message).toContain("5分到4小时");
     expect(status?.fetchedAt).toBe(Date.parse("2026-12-02T04:27:30Z"));
+  });
+
+  it("says 5m to 30m are the bars still on the old cache once the hour was filled", () => {
+    const now = Date.parse("2026-12-16T01:15:00Z");
+    const status = yahooCacheStatus(
+      [
+        {
+          timeframe: "5m",
+          source: "Yahoo Finance",
+          cacheFetchedAt: Date.parse("2026-12-15T16:48:00Z"),
+          latestBar: Date.parse("2026-12-15T16:45:00Z"),
+        },
+        {
+          timeframe: "1h",
+          source: "Yahoo Finance · 腾讯补齐",
+          cacheFetchedAt: now - 1000,
+          latestBar: Date.parse("2026-12-15T20:30:00Z"),
+        },
+        {
+          timeframe: "1d",
+          source: "Yahoo Finance · 腾讯补齐",
+          cacheFetchedAt: now - 1000,
+          latestBar: Date.parse("2026-12-15T14:30:00Z"),
+        },
+      ],
+      now,
+    );
+    expect(status?.stale).toBe(true);
+    expect(status?.message).toContain("5分到30分");
+    expect(status?.message).not.toContain("5分到4小时");
   });
 
   it("warns when the published cache missed the latest close, including a daily bar filled in later", () => {

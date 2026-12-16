@@ -113,6 +113,38 @@ export function parseTencentQuotes(text: string): TencentQuote[] {
   return quotes;
 }
 
+export type TencentMinute = { minute: number; price: number; volume: number };
+
+/**
+ * One cash-session minute tape. `date` is `YYYYMMDD` in New York.
+ * `volume` is cumulative from the open, not the minute's own print.
+ */
+export function parseTencentUsMinutes(payload: unknown, code: string): { date: string; minutes: TencentMinute[] } | null {
+  const block = (payload as { data?: Record<string, { data?: { date?: unknown; data?: unknown } }> })?.data?.[code];
+  const date = String(block?.data?.date ?? "");
+  const rows = block?.data?.data;
+  if (!/^\d{8}$/.test(date) || !Array.isArray(rows)) return null;
+  const minutes: TencentMinute[] = [];
+  for (const row of rows) {
+    if (typeof row !== "string") continue;
+    const [hm, priceText, volumeText] = row.trim().split(/\s+/);
+    if (!hm || hm.length !== 4) continue;
+    const minute = Number(hm.slice(0, 2)) * 60 + Number(hm.slice(2));
+    const price = Number(priceText);
+    const volume = Number(volumeText);
+    if (!Number.isFinite(minute) || minute < 0 || minute >= 24 * 60) continue;
+    if (!Number.isFinite(price) || price <= 0) continue;
+    minutes.push({ minute, price, volume: Number.isFinite(volume) && volume > 0 ? volume : 0 });
+  }
+  return minutes.length ? { date, minutes } : null;
+}
+
+export async function fetchTencentUsMinutes(code: string, signal?: AbortSignal): Promise<{ date: string; minutes: TencentMinute[] } | null> {
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query?code=${encodeURIComponent(code)}`;
+  const text = await fetchText(url, { source: "tencent", gate: gates.tencent, signal });
+  return parseTencentUsMinutes(JSON.parse(text) as unknown, code);
+}
+
 export async function fetchTencentKlines(
   code: string,
   period: "day" | "week",

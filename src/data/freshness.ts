@@ -158,6 +158,7 @@ export function equityCacheFreshness(
   now = Date.now(),
   latestIntradayBar?: number,
   latestDailyBar?: number,
+  hourlyFilled = false,
 ): { stale: boolean; ageMs: number; message: string | null } {
   if (!finite(fetchedAt)) return { stale: false, ageMs: Number.NaN, message: null };
   const ageMs = Math.max(0, now - fetchedAt);
@@ -173,7 +174,9 @@ export function equityCacheFreshness(
       stale: true,
       ageMs,
       message: covered
-        ? `美股盘中 K 线仍停在上一交易日（缓存已 ${age}）。日线已含今天，短周期因子还按旧缓存。报价可以更新。`
+        ? hourlyFilled
+          ? `美股盘中 K 线仍停在上一交易日（缓存已 ${age}）。日线和已结束的小时已补上，5分到30分还按旧缓存。报价可以更新。`
+          : `美股盘中 K 线仍停在上一交易日（缓存已 ${age}）。日线已含今天，短周期因子还按旧缓存。报价可以更新。`
         : `美股盘中 K 线仍停在上一交易日（缓存已 ${age}），今天的走势还没写进因子。报价可以更新。`,
     };
   }
@@ -182,7 +185,9 @@ export function equityCacheFreshness(
       stale: true,
       ageMs,
       message: covered
-        ? `美股 K 线缓存已 ${age}，短周期因子可能滞后。日线已是今天的。报价可以更新。`
+        ? hourlyFilled
+          ? `美股 K 线缓存已 ${age}，5分到30分可能滞后。日线和已结束的小时线已补上。报价可以更新。`
+          : `美股 K 线缓存已 ${age}，短周期因子可能滞后。日线已是今天的。报价可以更新。`
         : `美股 K 线缓存已 ${age}，盘中因子可能滞后。报价可以更新，因子仍按这份缓存计算。`,
     };
   }
@@ -192,7 +197,9 @@ export function equityCacheFreshness(
       stale: true,
       ageMs,
       message: covered
-        ? `盘中 K 线仍早于最近收盘（已 ${age}）。日线已补到这个交易日，5分到4小时还按旧缓存。报价可以更新。`
+        ? hourlyFilled
+          ? `盘中 K 线仍早于最近收盘（已 ${age}）。日线和 1 小时已补到这个交易日，5分到30分还按旧缓存。报价可以更新。`
+          : `盘中 K 线仍早于最近收盘（已 ${age}）。日线已补到这个交易日，5分到4小时还按旧缓存。报价可以更新。`
         : `美股 K 线缓存早于最近一次收盘（已 ${age}），收盘段还没写进因子。报价可以更新。`,
     };
   }
@@ -216,6 +223,14 @@ export function yahooCacheStatus(entries: YahooSnap[], now = Date.now()): CacheF
     if (!INTRADAY.has(entry.timeframe)) continue;
     latestIntradayBar = latestIntradayBar == null ? entry.latestBar : Math.max(latestIntradayBar, entry.latestBar);
   }
-  const freshness = equityCacheFreshness(fetchedAt, now, latestIntradayBar, latestDailyBar);
+  const close = lastRegularClose(now);
+  const hourlyFilled = yahoo.some(
+    (entry) =>
+      (entry.timeframe === "1h" || entry.timeframe === "4h") &&
+      !!entry.source?.includes("腾讯") &&
+      finite(entry.latestBar) &&
+      nyDateKey(entry.latestBar) >= nyDateKey(close),
+  );
+  const freshness = equityCacheFreshness(fetchedAt, now, latestIntradayBar, latestDailyBar, hourlyFilled);
   return { ...freshness, fetchedAt, mixed: newest - fetchedAt > 15 * 60 * 1000 };
 }

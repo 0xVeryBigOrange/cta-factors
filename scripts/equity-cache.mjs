@@ -317,8 +317,11 @@ export function normalizeYahooBars(rows, interval, regularMarketPrice) {
  * (QQQ 9.6×, NVDA 5.6×, SPY 2.0×) while the daily print itself looked normal.
  * Ordinary sessions in a 60-day sample of liquid names sit nearer 0.7–1.3×,
  * so a completed day under 1.5× is left alone. The open session is not scaled:
- * the daily total is still incomplete. Scaling keeps each bar's share of the
- * session, so a volume-weighted price inside the day does not move.
+ * the daily total is still incomplete. A session whose last bar ends before
+ * the cash close is the same case after the clock has moved on. The daily
+ * volume in that file is the midday print, and scaling to it would shrink the
+ * morning. Scaling keeps each bar's share of the session, so a volume-weighted
+ * price inside the day does not move.
  */
 const SESSION_VOLUME_EXCESS = 1.5;
 const HOUR_MS = 60 * 60_000;
@@ -356,6 +359,13 @@ function scaleClosedSessions(rows, dailyVolume, interval, now) {
   let next = null;
   for (const [key, group] of groups) {
     if (group.closeUtc == null || now < group.closeUtc) continue;
+    let lastTime = 0;
+    for (const index of group.indexes) {
+      const time = finiteNumber(rows[index][0]);
+      if (time != null && time > lastTime) lastTime = time;
+    }
+    // Last bar ends before the close, so this file was saved mid-session.
+    if (!(lastTime > 0) || lastTime + step < group.closeUtc) continue;
     const official = dailyVolume.get(key);
     if (official == null || !(official > 0)) continue;
     let sum = 0;

@@ -267,8 +267,16 @@ describe("session volume", () => {
     const daily = [bar("2026-06-15T13:30:00Z", 100)];
     const during = reconcileEquityVolumes({ "5m": intraday, "1d": daily }, at("2026-06-15T19:00:00Z"));
     expect(during["5m"]).toBe(intraday);
-    const after = reconcileEquityVolumes({ "15m": intraday, "1d": daily }, at("2026-06-15T20:30:00Z"));
+    const closed = [...intraday, bar("2026-06-15T19:55:00Z", 0)];
+    const after = reconcileEquityVolumes({ "15m": closed, "1d": daily }, at("2026-06-15T20:30:00Z"));
     expect(after["15m"].reduce((sum, row) => sum + row[5], 0)).toBe(100);
+  });
+
+  it("does not scale a session whose bars stop before the cash close", () => {
+    const intraday = [bar("2026-12-15T14:30:00Z", 8_000_000), bar("2026-12-15T16:30:00Z", 13_000_000)];
+    const daily = [bar("2026-12-15T14:30:00Z", 13_000_000)];
+    const series = { "1h": intraday, "1d": daily };
+    expect(reconcileEquityVolumes(series, at("2026-12-16T01:15:00Z"))).toBe(series);
   });
 
   it("scales an earlier closed day and leaves the open day", () => {
@@ -335,13 +343,17 @@ describe("session volume", () => {
 
   it("splits the hour's leftover across two impossible bars and then applies the daily cap", () => {
     const hour = [bar("2026-12-03T17:30:00Z", 1_000)];
-    const five = [bar("2026-12-03T17:30:00Z", 4_000), bar("2026-12-03T17:35:00Z", 6_000)];
+    const five = [
+      bar("2026-12-03T17:30:00Z", 4_000),
+      bar("2026-12-03T17:35:00Z", 6_000),
+      bar("2026-12-03T20:55:00Z", 0),
+    ];
     const daily = [bar("2026-12-03T14:30:00Z", 100)];
     const series = reconcileEquityVolumes(
       { "5m": five, "1h": hour, "1d": daily },
       at("2026-12-03T21:30:00Z"),
     );
-    expect(series["5m"].map((row) => row[5])).toEqual([40, 60]);
+    expect(series["5m"].map((row) => row[5])).toEqual([40, 60, 0]);
   });
 
   it("leaves the hour that is still printing, and a bar only modestly above its hour", () => {

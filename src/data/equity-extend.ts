@@ -21,7 +21,17 @@ export type SessionPatch = {
   weekly: Candle[];
   /** Session dates appended or revised, `YYYY-MM-DD`. */
   added: string[];
+  /** True when an overlapping session confirmed the two series are the same stock. */
+  anchored: boolean;
 };
+
+export type HourPatch = {
+  hourly: Candle[];
+  /** UTC timestamps of hours appended or revised. */
+  added: string[];
+};
+
+type MinutePrint = { minute: number; price: number; volume: number };
 
 function utcSession(candle: Candle): Omit<Dated, "candle"> | null {
   if (!Number.isFinite(candle.time) || !(candle.close > 0)) return null;
@@ -135,7 +145,12 @@ export function appendMissingSessions(
   additions: readonly Candle[],
   now = Date.now(),
 ): SessionPatch {
-  const unchanged = (): SessionPatch => ({ daily: daily.slice(), weekly: weekly.slice(), added: [] });
+  const unchanged = (anchored = false): SessionPatch => ({
+    daily: daily.slice(),
+    weekly: weekly.slice(),
+    added: [],
+    anchored,
+  });
   if (!daily.length || !additions.length) return unchanged();
 
   const incoming = new Map<string, Dated>();
@@ -178,8 +193,159 @@ export function appendMissingSessions(
     touched.add(nyWeekOpenFromInstant(nextDaily[index].time));
   }
 
-  if (!added.length) return unchanged();
+  if (!added.length) return unchanged(true);
   let nextWeekly = weekly.map((bar) => ({ ...bar }));
   for (const weekOpen of touched) nextWeekly = applyWeek(nextWeekly, nextDaily, weekOpen, daily);
-  return { daily: nextDaily, weekly: nextWeekly, added };
+  return { daily: nextDaily, weekly: nextWeekly, added, anchored: true };
+}
+
+const OPEN_MINUTE = 9 * 60 + 30;
+const HOUR_MS = 60 * 60_000;
+
+/** When a Yahoo hour stops being the bar that was printing at `fetchedAt`. */
+function hourEndUtc(barTime: number): number {
+  const [year, month, day] = nyDateKey(barTime).split("-").map(Number);
+  const close = nyCashCloseUtc(year, month, day);
+  if (close == null) return barTime + HOUR_MS;
+  if (barTime >= close) return barTime;
+  return Math.min(barTime + HOUR_MS, close);
+}
+
+function hourMoved(before: Candle, after: Candle): boolean {
+  if (moved(before, after)) return true;
+  return !(before.volume > 0) && after.volume > 0;
+}
+
+/**
+ * Roll one Tencent US minute tape into cash-session hours.
+ * `date` is `YYYYMMDD`. Each print is `{ minute, price, volume }` where
+ * `minute` is minutes from midnight in New York and `volume` is cumulative
+ * from the open. Hours open at 09:30, 10:30, … and the 16:00 (or 13:00 early
+ * close) print stays on the last hour. A bucket with fewer than 80% of its
+ * minutes is left out. A holiday returns nothing.
+ */
+export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePrint[]): Candle[] {
+  if (!/^\d{8}$/.test(date)) return [];
+  const year = Number(date.slice(0, 4));
+  const month = Number(date.slice(4, 6));
+  const day = Number(date.slice(6, 8));
+  const closeMinute = nyseCashCloseMinute(year, month, day);
+  if (closeMinute == null || closeMinute <= OPEN_MINUTE) return [];
+
+  type Bucket = {
+    start: number;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    prints: number;
+  };
+  const buckets = new Map<number, Bucket>();
+  let previous = 0;
+  const lastStart = OPEN_MINUTE + Math.floor((closeMinute - 1 - OPEN_MINUTE) / 60) * 60;
+  for (const row of minutes) {
+    if (!Number.isFinite(row.minute) || !(row.price > 0)) continue;
+    if (row.minute < OPEN_MINUTE || row.minute > closeMinute) continue;
+    const start = row.minute >= closeMinute ? lastStart : OPEN_MINUTE + Math.floor((row.minute - OPEN_MINUTE) / 60) * 60;
+    const volume = Number.isFinite(row.volume) ? row.volume : previous;
+    const delta = volume >= previous ? volume - previous : 0;
+    previous = Math.max(previous, volume);
+    const bucket = buckets.get(start);
+    if (!bucket) {
+      buckets.set(start, {
+        start,
+        open: row.price,
+        high: row.price,
+        low: row.price,
+        close: row.price,
+        volume: delta,
+        prints: 1,
+      });
+      continue;
+    }
+    bucket.high = Math.max(bucket.high, row.price);
+    bucket.low = Math.min(bucket.low, row.price);
+    bucket.close = row.price;
+    bucket.volume += delta;
+    bucket.prints += 1;
+  }
+
+  const openUtc = nySessionOpenUtc(year, month, day);
+  const candles: Candle[] = [];
+  for (const start of [...buckets.keys()].sort((a, b) => a - b)) {
+    const bucket = buckets.get(start);
+    if (!bucket) continue;
+    const span = Math.min(60, closeMinute - start);
+    if (bucket.prints < Math.ceil(span * 0.8)) continue;
+    const open = bucket.open;
+    const close = bucket.close;
+    candles.push({
+      time: openUtc + (start - OPEN_MINUTE) * 60_000,
+      open,
+      high: Math.max(bucket.high, open, close),
+      low: Math.min(bucket.low, open, close),
+      close,
+      volume: Math.round(bucket.volume),
+    });
+  }
+  return candles;
+}
+
+/**
+ * Splice completed Tencent hours onto a Yahoo 1h series.
+ * A finished overlap hour has to match within the daily tolerance. A miss
+ * means the tape is a different adjustment and nothing is changed. `trusted`
+ * is set when the daily anchor already matched, so a session with no overlapping
+ * hour can still be appended. Only the tail hour is revised, and only when
+ * `fetchedAt` falls inside it. Earlier hours keep Yahoo's high and low.
+ * An hour is appended only after it has ended (the last hour ends at the cash close).
+ */
+export function appendMissingHours(
+  hourly: readonly Candle[],
+  additions: readonly Candle[],
+  now = Date.now(),
+  fetchedAt = 0,
+  trusted = false,
+): HourPatch {
+  const unchanged = (): HourPatch => ({ hourly: hourly.slice(), added: [] });
+  if (!hourly.length || !additions.length) return unchanged();
+  const byTime = new Map<number, Candle>();
+  for (const bar of additions) {
+    if (!Number.isFinite(bar.time) || !(bar.close > 0)) continue;
+    byTime.set(bar.time, bar);
+  }
+  if (!byTime.size) return unchanged();
+
+  let matched = false;
+  for (let index = hourly.length - 1; index >= 0; index -= 1) {
+    const bar = hourly[index];
+    const other = byTime.get(bar.time);
+    if (!other) continue;
+    if (fetchedAt > 0 && fetchedAt < hourEndUtc(bar.time)) continue;
+    if (relativeGap(other.close, bar.close) > SESSION_CLOSE_TOLERANCE) return unchanged();
+    matched = true;
+    break;
+  }
+  if (!matched && !trusted) return unchanged();
+
+  const next = hourly.map((bar) => ({ ...bar }));
+  const added: string[] = [];
+  const last = next[next.length - 1];
+  const tail = byTime.get(last.time);
+  const tailEnd = hourEndUtc(last.time);
+  const wasPartial = fetchedAt > 0 && fetchedAt < tailEnd;
+  if (tail && wasPartial && now >= tailEnd && hourMoved(last, tail)) {
+    next[next.length - 1] = { ...tail, time: last.time };
+    added.push(new Date(last.time).toISOString());
+  }
+  const lastTime = next[next.length - 1].time;
+  const later = [...byTime.values()].filter((bar) => bar.time > lastTime).sort((a, b) => a.time - b.time);
+  for (const bar of later) {
+    if (now < hourEndUtc(bar.time)) continue;
+    next.push({ ...bar });
+    added.push(new Date(bar.time).toISOString());
+  }
+  if (!added.length) return unchanged();
+  return { hourly: next, added };
 }
