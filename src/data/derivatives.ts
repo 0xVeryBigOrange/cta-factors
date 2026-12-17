@@ -1,5 +1,16 @@
-import { fetchJson, gates, HttpError } from "./http";
+import { fetchJson, gates, HttpError, isAbort } from "./http";
 import type { Derivatives } from "../factors/catalog";
+
+type FundingPoint = { time: number; rate: number };
+
+/**
+ * Weekly funding momentum compares the last 6 weeks with the 6 weeks before
+ * that, so the series has to reach about 12 weeks. Gate returns a ~30-day
+ * window per call and Bitget returns 100 rows (~33 days at 8h). Three pages
+ * cover the window; a later page that fails keeps what already arrived.
+ */
+const FUNDING_HISTORY_MS = 86 * 24 * 60 * 60_000;
+const MAX_FUNDING_PAGES = 3;
 
 type Stat = {
   time?: number;
@@ -28,6 +39,102 @@ async function gateStats(contract: string, interval: string, limit: number, sign
   return data as Stat[];
 }
 
+function fundingCovers(points: FundingPoint[]): boolean {
+  if (points.length < 2) return false;
+  return points[points.length - 1].time - points[0].time >= FUNDING_HISTORY_MS;
+}
+
+function parseGateFunding(raw: unknown): FundingPoint[] {
+  if (!Array.isArray(raw)) return [];
+  const points: FundingPoint[] = [];
+  for (const row of raw) {
+    const item = row as { r?: string; t?: number };
+    const rate = asNumber(item.r);
+    const time = asNumber(item.t);
+    if (rate == null || time == null) continue;
+    points.push({ time: time * 1000, rate });
+  }
+  return points;
+}
+
+function parseBitgetFunding(raw: unknown): FundingPoint[] {
+  const rows = (raw as { data?: { fundingRate?: string; fundingTime?: string }[] })?.data ?? [];
+  const points: FundingPoint[] = [];
+  for (const row of rows) {
+    const rate = asNumber(row.fundingRate);
+    const time = asNumber(row.fundingTime);
+    if (rate == null || time == null) continue;
+    points.push({ time, rate });
+  }
+  return points;
+}
+
+/**
+ * `load` receives a 0-based page and the oldest timestamp already kept, in seconds.
+ * `fullPage` is how many rows a complete page has; fewer means history ran out.
+ */
+async function pagedFunding(
+  load: (page: number, beforeSec: number | undefined) => Promise<FundingPoint[]>,
+  fullPage: number,
+  signal?: AbortSignal,
+): Promise<FundingPoint[]> {
+  const pages: FundingPoint[][] = [];
+  let beforeSec: number | undefined;
+  for (let page = 0; page < MAX_FUNDING_PAGES; page++) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    let batch: FundingPoint[];
+    try {
+      batch = await load(page, beforeSec);
+    } catch (error) {
+      if (isAbort(error) || page === 0) throw error;
+      break;
+    }
+    if (!batch.length) break;
+    pages.push(batch);
+    const merged = mergePoints(pages);
+    if (fundingCovers(merged) || batch.length < fullPage) return merged;
+    const oldestSec = Math.round(merged[0].time / 1000);
+    if (beforeSec != null && oldestSec >= beforeSec) return merged;
+    beforeSec = oldestSec;
+  }
+  return mergePoints(pages);
+}
+
+async function gateFunding(contract: string, signal?: AbortSignal): Promise<FundingPoint[]> {
+  return pagedFunding(
+    async (page, beforeSec) => {
+      const cursor = beforeSec == null ? "" : `&to=${beforeSec}`;
+      const url = `https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=${contract}&limit=1000${cursor}`;
+      const raw = await fetchJson(url, {
+        source: "gate",
+        gate: gates.gate,
+        signal,
+        ...(page === 0 ? {} : { rateLimitRetries: 0 }),
+      });
+      return parseGateFunding(raw);
+    },
+    80,
+    signal,
+  );
+}
+
+async function bitgetFunding(symbol: string, signal?: AbortSignal): Promise<FundingPoint[]> {
+  return pagedFunding(
+    async (page) => {
+      const url = `https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol=${symbol}&productType=USDT-FUTURES&pageSize=100&pageNo=${page + 1}`;
+      const raw = await fetchJson(url, {
+        source: "bitget",
+        gate: gates.bitget,
+        signal,
+        ...(page === 0 ? {} : { rateLimitRetries: 0 }),
+      });
+      return parseBitgetFunding(raw);
+    },
+    100,
+    signal,
+  );
+}
+
 function pointsFromStats(rows: Stat[], field: "open_interest" | "lsr_account"): { time: number; value: number }[] {
   const points: { time: number; value: number }[] = [];
   for (const row of rows) {
@@ -45,11 +152,7 @@ async function fromGate(base: string, signal?: AbortSignal): Promise<{ data: Der
     gateStats(contract, "5m", 100, signal),
     gateStats(contract, "1h", 200, signal),
     gateStats(contract, "1d", 90, signal),
-    fetchJson(`https://api.gateio.ws/api/v4/futures/usdt/funding_rate?contract=${contract}&limit=100`, {
-      source: "gate",
-      gate: gates.gate,
-      signal,
-    }),
+    gateFunding(contract, signal),
     fetchJson(`https://api.gateio.ws/api/v4/futures/usdt/tickers?contract=${contract}`, {
       source: "gate",
       gate: gates.gate,
@@ -57,16 +160,7 @@ async function fromGate(base: string, signal?: AbortSignal): Promise<{ data: Der
     }),
   ]);
   const stats = [intraday, hourly, daily];
-  const funding = (Array.isArray(fundingRaw) ? fundingRaw : [])
-    .map((row) => {
-      const item = row as { r?: string; t?: number };
-      const rate = asNumber(item.r);
-      const time = asNumber(item.t);
-      if (rate == null || time == null) return null;
-      return { time: time * 1000, rate };
-    })
-    .filter((row): row is { time: number; rate: number } => !!row)
-    .sort((a, b) => a.time - b.time);
+  const funding = fundingRaw;
   const ticker = Array.isArray(tickerRaw) ? (tickerRaw[0] as { mark_price?: string; index_price?: string } | undefined) : undefined;
   const mark = asNumber(ticker?.mark_price);
   const index = asNumber(ticker?.index_price);
@@ -88,11 +182,7 @@ async function fromGate(base: string, signal?: AbortSignal): Promise<{ data: Der
 async function fromBitget(base: string, signal?: AbortSignal): Promise<{ data: Derivatives; source: string }> {
   const symbol = `${base}USDT`;
   const [fundingRaw, ratioRaw, tickerRaw] = await Promise.all([
-    fetchJson(`https://api.bitget.com/api/v2/mix/market/history-fund-rate?symbol=${symbol}&productType=USDT-FUTURES&pageSize=100`, {
-      source: "bitget",
-      gate: gates.bitget,
-      signal,
-    }),
+    bitgetFunding(symbol, signal),
     fetchJson(`https://api.bitget.com/api/v2/mix/market/account-long-short?symbol=${symbol}&productType=USDT-FUTURES&period=1h`, {
       source: "bitget",
       gate: gates.bitget,
@@ -104,15 +194,7 @@ async function fromBitget(base: string, signal?: AbortSignal): Promise<{ data: D
       signal,
     }),
   ]);
-  const fundingRows = ((fundingRaw as { data?: { fundingRate?: string; fundingTime?: string }[] }).data ?? [])
-    .map((row) => {
-      const rate = asNumber(row.fundingRate);
-      const time = asNumber(row.fundingTime);
-      if (rate == null || time == null) return null;
-      return { time, rate };
-    })
-    .filter((row): row is { time: number; rate: number } => !!row)
-    .sort((a, b) => a.time - b.time);
+  const fundingRows = fundingRaw;
   const lsr = ((ratioRaw as { data?: { longShortAccountRatio?: string; ts?: string }[] }).data ?? [])
     .map((row) => {
       const ratio = asNumber(row.longShortAccountRatio);
@@ -134,7 +216,7 @@ export async function fetchDerivatives(base: string, signal?: AbortSignal): Prom
   try {
     return await fromGate(base, signal);
   } catch (error) {
-    if ((error as { name?: string }).name === "AbortError") throw error;
+    if (isAbort(error)) throw error;
     return fromBitget(base, signal);
   }
 }
