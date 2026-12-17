@@ -157,6 +157,36 @@ function upTrend() {
   return trend(280, 100, 1);
 }
 
+describe("funding momentum history", () => {
+  const factor = FACTORS.find((item) => item.id === "funding-mom");
+  const WEEK = 7 * 24 * 60 * 60_000;
+
+  function funding(days: number) {
+    const step = 8 * 60 * 60_000;
+    const end = Date.UTC(2026, 11, 16);
+    const count = Math.round((days * 24 * 60 * 60_000) / step);
+    return Array.from({ length: count }, (_, index) => {
+      const time = end - (count - 1 - index) * step;
+      return { time, rate: end - time <= 6 * WEEK ? 0.0005 : 0.0001 };
+    });
+  }
+
+  function ctx(days: number, timeframe: "1d" | "1w") {
+    return { timeframe, derivatives: { funding: funding(days), oi: [], lsr: [], basis: null } };
+  }
+
+  it("stays empty on the weekly window when only a month of funding is available", () => {
+    expect(factor?.compute([], ctx(30, "1w"))).toBeNull();
+    expect(factor?.compute([], ctx(30, "1d"))).not.toBeNull();
+  });
+
+  it("shorts the weekly window once twelve weeks show funding getting more expensive", () => {
+    const reading = factor?.compute([], ctx(100, "1w"));
+    expect(reading?.direction).toBe("short");
+    expect(reading?.strength).toBeLessThan(0);
+  });
+});
+
 describe("category-balanced probability", () => {
   it("maps a zero score to 50% and saturates the extremes", () => {
     expect(longProbability(0)).toBeCloseTo(0.5);
