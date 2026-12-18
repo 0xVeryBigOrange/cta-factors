@@ -288,7 +288,11 @@ async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Pr
 
 async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const pair = `${base === "BTC" ? "XBT" : base}USDT`;
-  const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${KRAKEN_INTERVAL[tf]}`;
+  // Native 10080-minute bars open Thursday 00:00 UTC, because the Unix epoch
+  // is a Thursday. Binance, Gate, OKX 1Wutc and Bitget 1Wutc open Monday.
+  // Daily bars are UTC midnight, so the week is rebuilt from those instead.
+  const interval = tf === "1w" ? KRAKEN_INTERVAL["1d"] : KRAKEN_INTERVAL[tf];
+  const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}`;
   const data = (await fetchJson(url, { source: "kraken", gate: gates.kraken, signal, ...sourceHooks("kraken") })) as {
     error?: string[];
     result?: Record<string, unknown>;
@@ -296,14 +300,20 @@ async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Pr
   if (data.error?.length) return [];
   const rows = Object.entries(data.result ?? {}).find(([key]) => key !== "last")?.[1];
   if (!Array.isArray(rows)) return [];
-  return sortCandles(
+  const candles = sortCandles(
     rows.flatMap((row) => {
       if (!Array.isArray(row)) return [];
       const candle = makeCandle(Number(row[0]), row[1], row[2], row[3], row[4], row[6]);
       return candle ? [candle] : [];
     }),
   );
+  if (tf === "1w") return resample(candles, timeframeMs("1w"), MONDAY_UTC_MS);
+  return candles;
 }
+
+const DAY_MS = 24 * 60 * 60_000;
+/** Unix epoch is Thursday, so this lands weekly buckets on Monday 00:00 UTC. */
+const MONDAY_UTC_MS = 4 * DAY_MS;
 
 async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
   const granularity = COINBASE_GRANULARITY[tf];
@@ -319,10 +329,6 @@ async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): 
     }),
   );
 }
-
-const DAY_MS = 24 * 60 * 60_000;
-/** Unix epoch is Thursday, so this lands weekly buckets on Monday 00:00 UTC. */
-const MONDAY_UTC_MS = 4 * DAY_MS;
 
 /**
  * One candle per UTC day from CoinGecko `/market_chart?interval=daily`.

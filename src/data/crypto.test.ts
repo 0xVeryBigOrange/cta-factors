@@ -321,6 +321,40 @@ describe("UTC session bars", () => {
     expect(okx.some((url) => url.includes("bar=1D&") || url.includes("bar=1W&"))).toBe(false);
   });
 
+  it("rebuilds Kraken weekly bars on Monday from daily OHLC", async () => {
+    const seen: string[] = [];
+    const monday = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("kraken.com")) {
+        const rows = Array.from({ length: 21 * 7 }, (_, index) => {
+          const time = Math.floor((monday + index * 86_400_000) / 1000);
+          const price = 100 + index;
+          return [time, String(price), String(price + 1), String(price - 1), String(price), "0", "12", 1];
+        });
+        return Promise.resolve(json({ error: [], result: { XETHZUSD: rows, last: rows.at(-1)?.[0] } }));
+      }
+      return Promise.resolve(json([]));
+    });
+
+    const weekly = await fetchCryptoCandles("ETH", "1w");
+    const daily = await fetchCryptoCandles("ETH", "1d");
+    const kraken = seen.filter((url) => url.includes("kraken.com"));
+
+    expect(weekly.source).toBe("Kraken");
+    expect(weekly.candles).toHaveLength(21);
+    expect(weekly.candles[0].time).toBe(monday);
+    expect(weekly.candles[0].open).toBe(100);
+    expect(weekly.candles[0].close).toBe(106);
+    expect(weekly.candles[1].time - weekly.candles[0].time).toBe(7 * 86_400_000);
+    expect(daily.source).toBe("Kraken");
+    expect(daily.candles).toHaveLength(21 * 7);
+    expect(daily.candles[0].time).toBe(monday);
+    expect(kraken.some((url) => url.includes("interval=1440"))).toBe(true);
+    expect(kraken.some((url) => url.includes("interval=10080"))).toBe(false);
+  });
+
   it("asks Bitget for UTC-open daily and weekly bars when earlier venues are empty", async () => {
     const seen: string[] = [];
     vi.stubGlobal("fetch", (url: string) => {
