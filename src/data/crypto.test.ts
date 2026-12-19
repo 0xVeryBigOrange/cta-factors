@@ -457,6 +457,93 @@ describe("OKX earlier page", () => {
   });
 });
 
+describe("Bitget earlier pages", () => {
+  const week = 7 * 86_400_000;
+  const monday = Date.UTC(2024, 0, 1);
+
+  function bitgetWeeks(fromIndex: number, count: number): unknown[][] {
+    return Array.from({ length: count }, (_, index) => {
+      const time = monday + (fromIndex + index) * week;
+      return [String(time), "100", "110", "90", "105", "12"];
+    });
+  }
+
+  function earlierVenuesDown(href: string): boolean {
+    return href.includes("binance") || href.includes("okx.com") || href.includes("gateio");
+  }
+
+  it("loads earlier weekly pages until SMA200 and TSMOM250 have a sample", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget.com") && href.includes("granularity=1Wutc")) {
+        if (href.includes(`endTime=${monday + 100 * week}`)) {
+          return Promise.resolve(json({ code: "00000", data: bitgetWeeks(0, 100) }));
+        }
+        if (href.includes(`endTime=${monday + 200 * week}`)) {
+          return Promise.resolve(json({ code: "00000", data: bitgetWeeks(100, 100) }));
+        }
+        return Promise.resolve(json({ code: "00000", data: bitgetWeeks(200, 100) }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("BTC", "1w");
+    const bitget = seen.filter((url) => url.includes("bitget.com"));
+    expect(bundle.source).toBe("Bitget");
+    expect(bundle.candles).toHaveLength(300);
+    expect(bundle.candles[0].time).toBe(monday);
+    expect(bundle.candles[299].time).toBe(monday + 299 * week);
+    expect(bundle.candles[1].time - bundle.candles[0].time).toBe(week);
+    expect(bitget).toHaveLength(3);
+    expect(bitget.some((url) => url.includes("endTime="))).toBe(true);
+    expect(seen.some((url) => url.includes("kraken.com") || url.includes("coingecko"))).toBe(false);
+  });
+
+  it("keeps the newest Bitget weeks when an earlier page is rate limited", async () => {
+    const bitget: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("bitget.com") && href.includes("granularity=1Wutc")) {
+        bitget.push(href);
+        if (href.includes("endTime=")) return Promise.resolve(json({}, 429));
+        return Promise.resolve(json({ code: "00000", data: bitgetWeeks(200, 100) }));
+      }
+      return Promise.resolve(json([]));
+    });
+    const first = await fetchCryptoCandles("BTC", "1w");
+    expect(first.source).toBe("Bitget");
+    expect(first.candles).toHaveLength(100);
+    // A short Bitget week still walks later venues. CoinGecko's 15s gate would
+    // otherwise stall the next symbol even though Bitget itself is not cooled.
+    gates.gecko.reset();
+    const second = await fetchCryptoCandles("ETH", "1w");
+    expect(second.source).toBe("Bitget");
+    expect(second.candles).toHaveLength(100);
+    expect(bitget.filter((url) => url.includes("endTime="))).toHaveLength(2);
+    expect(bitget.filter((url) => !url.includes("endTime="))).toHaveLength(2);
+  });
+
+  it("does not ask Bitget for an earlier page when the first page is already long enough", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("binance")) return Promise.resolve(json({}, 451));
+      if (href.includes("okx.com")) return Promise.resolve(json({ code: "0", data: [] }));
+      if (href.includes("bitget.com")) return Promise.resolve(json({ code: "00000", data: hourly(240) }));
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("ETH", "1h");
+    expect(bundle.source).toBe("Bitget");
+    expect(bundle.candles).toHaveLength(240);
+    expect(seen.filter((url) => url.includes("bitget.com"))).toHaveLength(1);
+    expect(seen.some((url) => url.includes("endTime="))).toBe(false);
+  });
+});
+
 describe("CoinGecko daily fallback", () => {
   it("folds the trailing intraday print into the same UTC day", () => {
     const candles = coinGeckoDailyCandles(dailyChart(3, true).prices, dailyChart(3, true).total_volumes);
