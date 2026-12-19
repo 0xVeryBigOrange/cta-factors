@@ -270,12 +270,14 @@ async function fromGate(base: string, tf: Timeframe, signal?: AbortSignal): Prom
   );
 }
 
-async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
-  const url = `https://api.bitget.com/api/v2/spot/market/candles?symbol=${base}USDT&granularity=${BITGET_GRANULARITY[tf]}&limit=1000`;
-  const data = (await fetchJson(url, { source: "bitget", gate: gates.bitget, signal, ...sourceHooks("bitget") })) as {
-    code?: string;
-    data?: unknown[];
-  };
+/** Spot candles ask for 1000, but 1Dutc stops at 300 and 1Wutc stops at 100. */
+const BITGET_PAGE_LIMIT = 1000;
+/** `fetchCryptoCandles` stops walking once a venue reaches this length. */
+const BITGET_HISTORY_TARGET = 240;
+/** 100-bar weekly pages need three earlier calls to pass 240. */
+const BITGET_MAX_EARLIER_PAGES = 3;
+
+function parseBitgetCandles(data: { code?: string; data?: unknown[] }): Candle[] {
   if (data.code && data.code !== "00000") return [];
   return sortCandles(
     (data.data ?? []).flatMap((row) => {
@@ -284,6 +286,47 @@ async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Pr
       return candle ? [candle] : [];
     }),
   );
+}
+
+async function bitgetPage(
+  base: string,
+  tf: Timeframe,
+  signal: AbortSignal | undefined,
+  endTime?: number,
+): Promise<Candle[]> {
+  const cursor = endTime == null ? "" : `&endTime=${endTime}`;
+  const url = `https://api.bitget.com/api/v2/spot/market/candles?symbol=${base}USDT&granularity=${BITGET_GRANULARITY[tf]}&limit=${BITGET_PAGE_LIMIT}${cursor}`;
+  // An earlier page is optional. A 429 there must not cool Bitget: the newest
+  // bars are already usable, and a later venue can still fill a short series.
+  const data = (await fetchJson(url, {
+    source: "bitget",
+    gate: gates.bitget,
+    signal,
+    ...(endTime == null ? sourceHooks("bitget") : { rateLimitRetries: 0 }),
+  })) as { code?: string; data?: unknown[] };
+  return parseBitgetCandles(data);
+}
+
+async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
+  const latest = await bitgetPage(base, tf, signal);
+  // 1Wutc returns 100 bars, short of SMA200, EWMAC 32/128, and TSMOM 120/250.
+  // endTime walks backward; a full earlier page repeats the oldest stamp.
+  if (latest.length === 0 || latest.length >= BITGET_HISTORY_TARGET) return latest;
+  let merged = latest;
+  try {
+    for (let page = 0; page < BITGET_MAX_EARLIER_PAGES; page++) {
+      const earlier = await bitgetPage(base, tf, signal, merged[0].time);
+      if (!earlier.length) break;
+      const next = mergeCandles(earlier, merged);
+      if (!spacingOk(next, tf) || next.length <= merged.length) break;
+      merged = next;
+      if (merged.length >= BITGET_HISTORY_TARGET) break;
+    }
+  } catch (error) {
+    if (isAbort(error)) throw error;
+    return merged;
+  }
+  return merged;
 }
 
 async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
