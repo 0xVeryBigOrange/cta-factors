@@ -1,6 +1,17 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resample, resampleUsCashSession } from "./resample";
-import { equityQuoteIds, fetchTencentQuotes, parseTencentKlines, parseTencentQuote, parseTencentUsMinutes, symbolForTencentQuote, tencentQuoteCode } from "./tencent";
+import {
+  clearTencentCodeCache,
+  equityQuoteIds,
+  fetchTencentQuotes,
+  parseTencentKlines,
+  parseTencentQuote,
+  parseTencentUsMinutes,
+  resolveTencentCode,
+  symbolForTencentQuote,
+  tencentQuoteCode,
+} from "./tencent";
+import { gates } from "./http";
 import type { Candle } from "../types";
 
 function hour(time: number, close: number, volume = 10): Candle {
@@ -125,6 +136,11 @@ describe("US cash-session 4h bars", () => {
 });
 
 describe("tencent parsers", () => {
+  beforeEach(() => {
+    clearTencentCodeCache();
+    gates.tencent.reset();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -230,5 +246,73 @@ describe("tencent parsers", () => {
     expect(quote?.price).toBeCloseTo(342.56);
     expect(quote?.changePercent).toBeCloseTo(-1.9);
     expect(quote?.name).toBe("苹果");
+  });
+
+  it("retries a kline suffix after Tencent fails instead of caching a miss", async () => {
+    const seen: string[] = [];
+    let fail = true;
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (fail) return Promise.resolve(new Response("down", { status: 503 }));
+      const code = href.includes("usJPM.N") ? "usJPM.N" : "";
+      if (!code) {
+        return Promise.resolve(new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 }));
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            code: 0,
+            data: { [code]: { day: [["2026-12-18", "100", "101", "102", "99", "1000"]] } },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
+
+    expect(await resolveTencentCode("JPM", undefined)).toBeNull();
+    expect(seen).toHaveLength(4);
+    fail = false;
+    expect(await resolveTencentCode("JPM", undefined)).toBe("usJPM.N");
+    expect(seen.filter((url) => url.includes("usJPM.OQ"))).toHaveLength(2);
+  });
+
+  it("remembers a suffix only after every candidate answered without bars", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      seen.push(String(url));
+      return Promise.resolve(new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 }));
+    });
+    expect(await resolveTencentCode("NOTATICKER", undefined)).toBeNull();
+    expect(await resolveTencentCode("NOTATICKER", undefined)).toBeNull();
+    expect(seen).toHaveLength(4);
+  });
+
+  it("stops resolving suffixes when the caller aborts the request", async () => {
+    const controller = new AbortController();
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      seen.push(String(url));
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        controller.abort();
+      });
+    });
+    await expect(resolveTencentCode("IBM", undefined, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(seen).toHaveLength(1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            code: 0,
+            data: { "usIBM.N": { day: [["2026-12-18", "100", "101", "102", "99", "1000"]] } },
+          }),
+          { status: 200 },
+        ),
+      );
+    });
+    expect(await resolveTencentCode("IBM", undefined)).toBe("usIBM.N");
   });
 });
