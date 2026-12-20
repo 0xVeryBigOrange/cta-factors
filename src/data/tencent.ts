@@ -1,5 +1,5 @@
 import type { Candle } from "../types";
-import { fetchText, gates } from "./http";
+import { fetchText, gates, isAbort } from "./http";
 import { sortCandles } from "./resample";
 
 export type TencentQuote = {
@@ -157,9 +157,15 @@ export async function fetchTencentKlines(
   return parseTencentKlines(payload, code, period);
 }
 
+/** Drop remembered kline ids. Tests use this so one case cannot hide the next. */
+export function clearTencentCodeCache(): void {
+  CODE_CACHE.clear();
+}
+
 export async function resolveTencentCode(symbol: string, preset: string | undefined, signal?: AbortSignal): Promise<string | null> {
   const cached = CODE_CACHE.get(symbol);
   if (cached !== undefined) return cached;
+  let failed = false;
   for (const code of knownTencentCode(symbol, preset)) {
     try {
       const candles = await fetchTencentKlines(code, "day", 3, signal);
@@ -167,11 +173,14 @@ export async function resolveTencentCode(symbol: string, preset: string | undefi
         CODE_CACHE.set(symbol, code);
         return code;
       }
-    } catch {
-      /* try the next suffix */
+    } catch (error) {
+      if (isAbort(error) || signal?.aborted) throw error;
+      failed = true;
     }
   }
-  CODE_CACHE.set(symbol, null);
+  // A timeout or 5xx is not a missing ticker. Caching that miss would keep a
+  // custom symbol blank after Tencent recovers.
+  if (!failed) CODE_CACHE.set(symbol, null);
   return null;
 }
 
