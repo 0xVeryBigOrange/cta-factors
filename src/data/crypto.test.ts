@@ -544,6 +544,127 @@ describe("Bitget earlier pages", () => {
   });
 });
 
+describe("Coinbase rebuilt bars", () => {
+  function earlierVenuesDown(href: string): boolean {
+    return (
+      href.includes("binance") ||
+      href.includes("okx.com") ||
+      href.includes("gateio") ||
+      href.includes("bitget.com") ||
+      href.includes("kraken.com")
+    );
+  }
+
+  /** Coinbase rows are newest first: time, low, high, open, close, volume. */
+  function coinbaseRows(count: number, stepSec: number, startMs: number): unknown[][] {
+    return Array.from({ length: count }, (_, index) => {
+      const time = Math.floor((startMs + (count - 1 - index) * stepSec * 1000) / 1000);
+      const price = 100 + (count - 1 - index);
+      return [time, price - 2, price + 2, price - 1, price, 3];
+    });
+  }
+
+  it("rolls Coinbase 15m bars into 30m when earlier venues are empty", async () => {
+    const seen: string[] = [];
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("coinbase.com") && href.includes("granularity=900")) {
+        return Promise.resolve(json(coinbaseRows(80, 900, start)));
+      }
+      return Promise.resolve(json([]));
+    });
+    const half = await fetchCryptoCandles("BTC", "15m");
+    const rebuilt = await fetchCryptoCandles("BTC", "30m");
+    const coinbase = seen.filter((url) => url.includes("coinbase.com") && url.includes("/candles"));
+    expect(half.source).toBe("Coinbase");
+    expect(half.candles).toHaveLength(80);
+    expect(rebuilt.source).toBe("Coinbase");
+    expect(rebuilt.candles).toHaveLength(40);
+    expect(rebuilt.candles[0].time).toBe(start);
+    expect(rebuilt.candles[0].open).toBe(99);
+    expect(rebuilt.candles[0].close).toBe(101);
+    expect(rebuilt.candles[0].high).toBe(103);
+    expect(rebuilt.candles[0].low).toBe(98);
+    expect(rebuilt.candles[0].volume).toBe(6);
+    expect(rebuilt.candles[1].time - rebuilt.candles[0].time).toBe(30 * 60_000);
+    expect(coinbase).toHaveLength(1);
+    expect(coinbase[0]).toContain("granularity=900");
+    expect(seen.some((url) => url.includes("granularity=1800"))).toBe(false);
+  });
+
+  it("rolls Coinbase hourly bars into UTC 4h buckets", async () => {
+    const seen: string[] = [];
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("coinbase.com") && href.includes("granularity=3600")) {
+        return Promise.resolve(json(coinbaseRows(80, 3600, start)));
+      }
+      return Promise.resolve(json([]));
+    });
+    const hourlyBars = await fetchCryptoCandles("ETH", "1h");
+    const rebuilt = await fetchCryptoCandles("ETH", "4h");
+    expect(hourlyBars.source).toBe("Coinbase");
+    expect(rebuilt.source).toBe("Coinbase");
+    expect(rebuilt.candles).toHaveLength(20);
+    expect(rebuilt.candles[0].time).toBe(start);
+    expect(rebuilt.candles[0].open).toBe(99);
+    expect(rebuilt.candles[0].close).toBe(103);
+    expect(rebuilt.candles[1].time - rebuilt.candles[0].time).toBe(4 * 3_600_000);
+    expect(seen.filter((url) => url.includes("granularity=3600"))).toHaveLength(1);
+    expect(seen.some((url) => url.includes("granularity=14400"))).toBe(false);
+  });
+
+  it("rolls Coinbase daily bars into Monday weeks", async () => {
+    const seen: string[] = [];
+    const monday = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("coinbase.com") && href.includes("granularity=86400")) {
+        return Promise.resolve(json(coinbaseRows(21 * 7, 86_400, monday)));
+      }
+      if (href.includes("market_chart")) return Promise.resolve(json(dailyChart(10)));
+      return Promise.resolve(json([]));
+    });
+    const daily = await fetchCryptoCandles("SOL", "1d");
+    const weekly = await fetchCryptoCandles("SOL", "1w");
+    expect(daily.source).toBe("Coinbase");
+    expect(daily.candles).toHaveLength(21 * 7);
+    expect(weekly.source).toBe("Coinbase");
+    expect(weekly.candles).toHaveLength(21);
+    expect(weekly.candles[0].time).toBe(monday);
+    expect(weekly.candles[0].open).toBe(99);
+    expect(weekly.candles[0].close).toBe(106);
+    expect(weekly.candles[1].time - weekly.candles[0].time).toBe(7 * 86_400_000);
+    expect(seen.filter((url) => url.includes("granularity=86400"))).toHaveLength(1);
+    expect(seen.some((url) => url.includes("granularity=604800"))).toBe(false);
+  });
+
+  it("keeps a longer CoinGecko week when Coinbase can only rebuild about 50 weeks", async () => {
+    const monday = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("coinbase.com") && href.includes("granularity=86400")) {
+        return Promise.resolve(json(coinbaseRows(40 * 7, 86_400, monday)));
+      }
+      if (href.includes("market_chart")) return Promise.resolve(json(dailyChart(60 * 7)));
+      return Promise.resolve(json([]));
+    });
+    const weekly = await fetchCryptoCandles("BTC", "1w");
+    expect(weekly.source).toBe("CoinGecko");
+    expect(weekly.candles).toHaveLength(60);
+    expect(weekly.candles[0].time).toBe(monday);
+  });
+});
+
 describe("CoinGecko daily fallback", () => {
   it("folds the trailing intraday print into the same UTC day", () => {
     const candles = coinGeckoDailyCandles(dailyChart(3, true).prices, dailyChart(3, true).total_volumes);
