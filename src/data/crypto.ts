@@ -57,11 +57,15 @@ const KRAKEN_INTERVAL: Record<Timeframe, number> = {
   "1w": 10080,
 };
 
+/** Coinbase has no 30m, 4h, or weekly candles. Those bars are rolled up from a finer native series. */
 const COINBASE_GRANULARITY: Partial<Record<Timeframe, number>> = {
   "5m": 300,
   "15m": 900,
+  "30m": 900,
   "1h": 3600,
+  "4h": 3600,
   "1d": 86400,
+  "1w": 86400,
 };
 
 const GECKO_IDS: Record<string, string> = {
@@ -124,9 +128,15 @@ type GeckoEntry = { expires: number; promise: Promise<unknown> };
 
 const geckoCache = new Map<string, GeckoEntry>();
 
+/** Same native series feeds 15m and 30m, 1h and 4h, and 1d and 1w during one load. */
+const COINBASE_CANDLE_TTL_MS = 20_000;
+
+const coinbaseCache = new Map<string, { expires: number; candles: Candle[] }>();
+
 export function clearCryptoCooldown(): void {
   cooldown.clear();
   geckoCache.clear();
+  coinbaseCache.clear();
   gates.gecko.reset();
 }
 
@@ -358,19 +368,34 @@ const DAY_MS = 24 * 60 * 60_000;
 /** Unix epoch is Thursday, so this lands weekly buckets on Monday 00:00 UTC. */
 const MONDAY_UTC_MS = 4 * DAY_MS;
 
-async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
-  const granularity = COINBASE_GRANULARITY[tf];
-  if (!granularity) return [];
+async function coinbaseNative(base: string, granularity: number, signal?: AbortSignal): Promise<Candle[]> {
+  const key = `${base}:${granularity}`;
+  const hit = coinbaseCache.get(key);
+  if (hit && hit.expires > Date.now()) return hit.candles;
   const url = `https://api.exchange.coinbase.com/products/${base}-USD/candles?granularity=${granularity}`;
   const data = await fetchJson(url, { source: "coinbase", gate: gates.coinbase, signal, ...sourceHooks("coinbase") });
   if (!Array.isArray(data)) return [];
-  return sortCandles(
+  const candles = sortCandles(
     data.flatMap((row) => {
       if (!Array.isArray(row)) return [];
       const candle = makeCandle(Number(row[0]), row[3], row[2], row[1], row[4], row[5]);
       return candle ? [candle] : [];
     }),
   );
+  coinbaseCache.set(key, { expires: Date.now() + COINBASE_CANDLE_TTL_MS, candles });
+  return candles;
+}
+
+async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
+  const granularity = COINBASE_GRANULARITY[tf];
+  if (!granularity) return [];
+  const candles = await coinbaseNative(base, granularity, signal);
+  // 4h stays on UTC buckets, matching Binance and the other crypto venues.
+  // The week opens Monday 00:00 UTC, same as Kraken and CoinGecko.
+  if (tf === "30m") return resample(candles, timeframeMs("30m"));
+  if (tf === "4h") return resample(candles, timeframeMs("4h"));
+  if (tf === "1w") return resample(candles, timeframeMs("1w"), MONDAY_UTC_MS);
+  return candles;
 }
 
 /**
