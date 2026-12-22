@@ -647,6 +647,49 @@ describe("Coinbase rebuilt bars", () => {
     expect(seen.some((url) => url.includes("granularity=604800"))).toBe(false);
   });
 
+  it("shares one in-flight Coinbase request when 15m and 30m load together", async () => {
+    let coinbaseCalls = 0;
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (earlierVenuesDown(href)) return Promise.resolve(json({}, 451));
+      if (href.includes("coinbase.com") && href.includes("granularity=900")) {
+        coinbaseCalls += 1;
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(json(coinbaseRows(80, 900, start))), 30);
+        });
+      }
+      return Promise.resolve(json([]));
+    });
+    const [half, rebuilt] = await Promise.all([fetchCryptoCandles("BTC", "15m"), fetchCryptoCandles("BTC", "30m")]);
+    expect(half.source).toBe("Coinbase");
+    expect(rebuilt.source).toBe("Coinbase");
+    expect(half.candles).toHaveLength(80);
+    expect(rebuilt.candles).toHaveLength(40);
+    expect(rebuilt.candles[0].time).toBe(start);
+    expect(coinbaseCalls).toBe(1);
+  });
+
+  it("retries Coinbase candles after a failed request instead of reusing it", async () => {
+    let calls = 0;
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (earlierVenuesDown(href)) return Promise.resolve(json([]));
+      if (href.includes("coinbase.com") && href.includes("/candles")) {
+        calls += 1;
+        if (calls === 1) return Promise.resolve(json({ message: "NotFound" }, 404));
+        return Promise.resolve(json(coinbaseRows(80, 900, start)));
+      }
+      return Promise.resolve(json([]));
+    });
+    await expect(fetchCryptoCandles("BTC", "15m")).rejects.toBeInstanceOf(HttpError);
+    const bundle = await fetchCryptoCandles("BTC", "15m");
+    expect(bundle.source).toBe("Coinbase");
+    expect(bundle.candles).toHaveLength(80);
+    expect(calls).toBe(2);
+  });
+
   it("keeps a longer CoinGecko week when Coinbase can only rebuild about 50 weeks", async () => {
     const monday = Date.UTC(2024, 0, 1);
     vi.stubGlobal("fetch", (url: string) => {

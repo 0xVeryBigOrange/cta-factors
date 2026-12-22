@@ -131,7 +131,9 @@ const geckoCache = new Map<string, GeckoEntry>();
 /** Same native series feeds 15m and 30m, 1h and 4h, and 1d and 1w during one load. */
 const COINBASE_CANDLE_TTL_MS = 20_000;
 
-const coinbaseCache = new Map<string, { expires: number; candles: Candle[] }>();
+type CoinbaseEntry = { expires: number; promise: Promise<Candle[]> };
+
+const coinbaseCache = new Map<string, CoinbaseEntry>();
 
 export function clearCryptoCooldown(): void {
   cooldown.clear();
@@ -369,21 +371,37 @@ const DAY_MS = 24 * 60 * 60_000;
 const MONDAY_UTC_MS = 4 * DAY_MS;
 
 async function coinbaseNative(base: string, granularity: number, signal?: AbortSignal): Promise<Candle[]> {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const key = `${base}:${granularity}`;
   const hit = coinbaseCache.get(key);
-  if (hit && hit.expires > Date.now()) return hit.candles;
+  // The page loads several periods at once. 15m and 30m, 1h and 4h, and 1d
+  // and 1w have to join the request that is already in flight, not only a
+  // response that has already landed.
+  if (hit && hit.expires > Date.now()) return hit.promise;
   const url = `https://api.exchange.coinbase.com/products/${base}-USD/candles?granularity=${granularity}`;
-  const data = await fetchJson(url, { source: "coinbase", gate: gates.coinbase, signal, ...sourceHooks("coinbase") });
-  if (!Array.isArray(data)) return [];
-  const candles = sortCandles(
-    data.flatMap((row) => {
-      if (!Array.isArray(row)) return [];
-      const candle = makeCandle(Number(row[0]), row[3], row[2], row[1], row[4], row[5]);
-      return candle ? [candle] : [];
-    }),
+  const promise = fetchJson(url, { source: "coinbase", gate: gates.coinbase, signal, ...sourceHooks("coinbase") }).then(
+    (data) => {
+      if (!Array.isArray(data)) return [];
+      return sortCandles(
+        data.flatMap((row) => {
+          if (!Array.isArray(row)) return [];
+          const candle = makeCandle(Number(row[0]), row[3], row[2], row[1], row[4], row[5]);
+          return candle ? [candle] : [];
+        }),
+      );
+    },
   );
-  coinbaseCache.set(key, { expires: Date.now() + COINBASE_CANDLE_TTL_MS, candles });
-  return candles;
+  const entry: CoinbaseEntry = { expires: Date.now() + COINBASE_CANDLE_TTL_MS, promise };
+  coinbaseCache.set(key, entry);
+  promise.then(
+    () => {
+      entry.expires = Date.now() + COINBASE_CANDLE_TTL_MS;
+    },
+    () => {
+      if (coinbaseCache.get(key)?.promise === promise) coinbaseCache.delete(key);
+    },
+  );
+  return promise;
 }
 
 async function fromCoinbase(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
