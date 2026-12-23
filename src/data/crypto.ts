@@ -341,27 +341,65 @@ async function fromBitget(base: string, tf: Timeframe, signal?: AbortSignal): Pr
   return merged;
 }
 
-async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
-  const pair = `${base === "BTC" ? "XBT" : base}USDT`;
-  // Native 10080-minute bars open Thursday 00:00 UTC, because the Unix epoch
-  // is a Thursday. Binance, Gate, OKX 1Wutc and Bitget 1Wutc open Monday.
-  // Daily bars are UTC midnight, so the week is rebuilt from those instead.
-  const interval = tf === "1w" ? KRAKEN_INTERVAL["1d"] : KRAKEN_INTERVAL[tf];
-  const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}`;
-  const data = (await fetchJson(url, { source: "kraken", gate: gates.kraken, signal, ...sourceHooks("kraken") })) as {
-    error?: string[];
-    result?: Record<string, unknown>;
-  };
+/** Kraken lists BTC as XBT. Other bases match the spot ticker, including DOGE. */
+function krakenAsset(base: string): string {
+  return base === "BTC" ? "XBT" : base;
+}
+
+/**
+ * Prefer the USDT book so Kraken stays close to Binance, OKX, Gate, and Bitget.
+ * Several universe names, TRX among them, have no USDT pair. Those still trade
+ * against USD, which is also what Coinbase quotes. TRX is missing on Coinbase,
+ * so without the USD pair a short-timeframe fallback would skip Kraken and
+ * then have nowhere left to go: CoinGecko has no 5m to 1h.
+ */
+function krakenPairs(base: string): [string, string] {
+  const asset = krakenAsset(base);
+  return [`${asset}USDT`, `${asset}USD`];
+}
+
+function krakenUnknownPair(error: string[] | undefined): boolean {
+  return !!error?.some((item) => /unknown asset pair/i.test(item));
+}
+
+function parseKrakenCandles(data: { error?: string[]; result?: Record<string, unknown> }): Candle[] {
   if (data.error?.length) return [];
   const rows = Object.entries(data.result ?? {}).find(([key]) => key !== "last")?.[1];
   if (!Array.isArray(rows)) return [];
-  const candles = sortCandles(
+  return sortCandles(
     rows.flatMap((row) => {
       if (!Array.isArray(row)) return [];
       const candle = makeCandle(Number(row[0]), row[1], row[2], row[3], row[4], row[6]);
       return candle ? [candle] : [];
     }),
   );
+}
+
+async function krakenOhlc(
+  pair: string,
+  interval: number,
+  signal?: AbortSignal,
+): Promise<{ error?: string[]; result?: Record<string, unknown> }> {
+  const url = `https://api.kraken.com/0/public/OHLC?pair=${pair}&interval=${interval}`;
+  return (await fetchJson(url, { source: "kraken", gate: gates.kraken, signal, ...sourceHooks("kraken") })) as {
+    error?: string[];
+    result?: Record<string, unknown>;
+  };
+}
+
+async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Promise<Candle[]> {
+  // Native 10080-minute bars open Thursday 00:00 UTC, because the Unix epoch
+  // is a Thursday. Binance, Gate, OKX 1Wutc and Bitget 1Wutc open Monday.
+  // Daily bars are UTC midnight, so the week is rebuilt from those instead.
+  const interval = tf === "1w" ? KRAKEN_INTERVAL["1d"] : KRAKEN_INTERVAL[tf];
+  const [usdtPair, usdPair] = krakenPairs(base);
+  const primary = await krakenOhlc(usdtPair, interval, signal);
+  let candles = parseKrakenCandles(primary);
+  // An unknown USDT pair is not a Kraken outage. Ask the USD book once, and
+  // leave other Kraken errors alone so a later venue can still answer.
+  if (!candles.length && krakenUnknownPair(primary.error)) {
+    candles = parseKrakenCandles(await krakenOhlc(usdPair, interval, signal));
+  }
   if (tf === "1w") return resample(candles, timeframeMs("1w"), MONDAY_UTC_MS);
   return candles;
 }

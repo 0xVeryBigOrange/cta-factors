@@ -353,6 +353,90 @@ describe("UTC session bars", () => {
     expect(daily.candles[0].time).toBe(monday);
     expect(kraken.some((url) => url.includes("interval=1440"))).toBe(true);
     expect(kraken.some((url) => url.includes("interval=10080"))).toBe(false);
+    expect(kraken.some((url) => url.includes("pair=ETHUSDT"))).toBe(true);
+    expect(kraken.some((url) => url.includes("pair=ETHUSD&"))).toBe(false);
+  });
+
+  it("falls back to the Kraken USD book when the USDT pair is missing", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("kraken.com") && href.includes("pair=TRXUSDT")) {
+        return Promise.resolve(json({ error: ["EQuery:Unknown asset pair"] }));
+      }
+      if (href.includes("kraken.com") && href.includes("pair=TRXUSD&")) {
+        const rows = Array.from({ length: 240 }, (_, index) => {
+          const time = Math.floor((Date.UTC(2024, 0, 1) + index * 3_600_000) / 1000);
+          return [time, "0.12", "0.13", "0.11", "0.125", "0.124", "80", 12];
+        });
+        return Promise.resolve(json({ error: [], result: { TRXUSD: rows, last: rows.at(-1)?.[0] } }));
+      }
+      return Promise.resolve(json([]));
+    });
+
+    const bundle = await fetchCryptoCandles("TRX", "1h");
+    const kraken = seen.filter((url) => url.includes("kraken.com"));
+    expect(bundle.source).toBe("Kraken");
+    expect(bundle.candles).toHaveLength(240);
+    expect(bundle.candles[0].close).toBe(0.125);
+    expect(kraken.some((url) => url.includes("pair=TRXUSDT"))).toBe(true);
+    expect(kraken.some((url) => url.includes("pair=TRXUSD&"))).toBe(true);
+    expect(seen.some((url) => url.includes("coinbase.com") || url.includes("coingecko"))).toBe(false);
+  });
+
+  it("rebuilds Monday weeks from Kraken USD daily bars when USDT is missing", async () => {
+    const monday = Date.UTC(2024, 0, 1);
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("kraken.com") && href.includes("pair=TRXUSDT")) {
+        return Promise.resolve(json({ error: ["EQuery:Unknown asset pair"] }));
+      }
+      if (href.includes("kraken.com") && href.includes("pair=TRXUSD&")) {
+        const rows = Array.from({ length: 21 * 7 }, (_, index) => {
+          const time = Math.floor((monday + index * 86_400_000) / 1000);
+          const price = 0.1 + index * 0.001;
+          return [time, String(price), String(price + 0.001), String(price - 0.001), String(price), String(price), "12", 1];
+        });
+        return Promise.resolve(json({ error: [], result: { TRXUSD: rows, last: rows.at(-1)?.[0] } }));
+      }
+      if (href.includes("market_chart")) return Promise.resolve(json(dailyChart(10)));
+      return Promise.resolve(json([]));
+    });
+
+    const weekly = await fetchCryptoCandles("TRX", "1w");
+    expect(weekly.source).toBe("Kraken");
+    expect(weekly.candles).toHaveLength(21);
+    expect(weekly.candles[0].time).toBe(monday);
+    expect(weekly.candles[1].time - weekly.candles[0].time).toBe(7 * 86_400_000);
+    expect(seen.some((url) => url.includes("pair=TRXUSD&") && url.includes("interval=1440"))).toBe(true);
+    expect(seen.some((url) => url.includes("interval=10080"))).toBe(false);
+  });
+
+  it("does not ask Kraken USD after a USDT pair error that is not a missing market", async () => {
+    const seen: string[] = [];
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      if (href.includes("kraken.com")) {
+        return Promise.resolve(json({ error: ["EAPI:Rate limit exceeded"] }));
+      }
+      if (href.includes("coinbase.com") && href.includes("granularity=3600")) {
+        const rows = Array.from({ length: 80 }, (_, index) => {
+          const time = Math.floor((start + (79 - index) * 3_600_000) / 1000);
+          return [time, 98, 102, 99, 100, 3];
+        });
+        return Promise.resolve(json(rows));
+      }
+      return Promise.resolve(json([]));
+    });
+    const bundle = await fetchCryptoCandles("ETH", "1h");
+    expect(bundle.source).toBe("Coinbase");
+    expect(seen.some((url) => url.includes("pair=ETHUSDT"))).toBe(true);
+    expect(seen.some((url) => url.includes("pair=ETHUSD&"))).toBe(false);
   });
 
   it("asks Bitget for UTC-open daily and weekly bars when earlier venues are empty", async () => {
