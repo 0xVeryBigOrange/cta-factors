@@ -162,6 +162,53 @@ describe("append missing equity sessions", () => {
     expect(patched.added).toEqual([]);
     expect(patched.anchored).toBe(true);
   });
+
+  it("fills a finished session Yahoo dropped between two cached days", () => {
+    // Published 2026-12-23 cache jumped from Dec 21 to Dec 23 on every symbol.
+    // Intraday bars for Dec 22 were present; the daily close had been left null
+    // and normalizeYahooBars dropped that day. lastKey-only splicing never
+    // put it back, because Dec 23 was already the tail.
+    const cached = [
+      bar("2026-12-21T14:30:00Z", 336.2, 342.59, 336, 342.01, 39_083_800),
+      bar("2026-12-23T14:30:00Z", 342.46, 343.11, 340.38, 342.37, 11_322_198),
+    ];
+    const week = [bar("2026-12-21T05:00:00Z", 336.2, 343.11, 336, 342.37, 50_405_998)];
+    const additions = [
+      tencent("2026-12-21", 336.2, 342.59, 336, 342.01, 39_083_800),
+      tencent("2026-12-22", 345.03, 345.62, 340.72, 341.54, 32_541_400),
+      tencent("2026-12-23", 342.47, 343.11, 340.38, 342.43, 24_437_843),
+    ];
+    const patched = appendMissingSessions(cached, week, additions, Date.parse("2026-12-24T01:15:00Z"));
+    expect(patched.added).toEqual(["2026-12-22", "2026-12-23"]);
+    expect(patched.daily.map((item) => item.time)).toEqual([
+      Date.parse("2026-12-21T14:30:00Z"),
+      Date.parse("2026-12-22T14:30:00Z"),
+      Date.parse("2026-12-23T14:30:00Z"),
+    ]);
+    expect(patched.daily[1].close).toBeCloseTo(341.54);
+    expect(patched.daily[1].volume).toBe(32_541_400);
+    expect(patched.daily[2].close).toBeCloseTo(342.43);
+    expect(patched.daily[2].volume).toBe(24_437_843);
+    expect(patched.weekly[0].close).toBeCloseTo(342.43);
+    expect(patched.weekly[0].volume).toBe(50_405_998 + 32_541_400 + (24_437_843 - 11_322_198));
+    expect(cached[1].close).toBeCloseTo(342.37);
+  });
+
+  it("does not rewrite an older cached session when Tencent's print drifted", () => {
+    const cached = [
+      bar("2026-12-21T14:30:00Z", 336.2, 342.59, 336, 342.01, 39_083_800),
+      bar("2026-12-23T14:30:00Z", 342.46, 343.11, 340.38, 342.37, 11_322_198),
+    ];
+    const additions = [
+      tencent("2026-12-21", 336.2, 342.59, 336, 342.01, 10),
+      tencent("2026-12-22", 345.03, 345.62, 340.72, 341.54, 32_541_400),
+      tencent("2026-12-23", 342.46, 343.11, 340.38, 342.37, 11_322_198),
+    ];
+    const patched = appendMissingSessions(cached, [], additions, Date.parse("2026-12-24T01:15:00Z"));
+    expect(patched.added).toEqual(["2026-12-22"]);
+    expect(patched.daily[0].volume).toBe(39_083_800);
+    expect(patched.daily[1].time).toBe(Date.parse("2026-12-22T14:30:00Z"));
+  });
 });
 
 function prints(from: number, to: number, priceAt: (minute: number) => number, volumeAt: (minute: number) => number) {
