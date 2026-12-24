@@ -132,12 +132,15 @@ function applyWeek(weekly: Candle[], daily: readonly Candle[], weekOpen: number,
 /**
  * Splice Tencent daily sessions onto a Yahoo cache.
  * `additions` use UTC midnight of the session date (Tencent's date stamp).
- * Yahoo bars use the cash-session timestamp. A session is appended only after
+ * Yahoo bars use the cash-session timestamp. A session is inserted only after
  * the open, and a not-yet-closed session is kept only when it is today's.
- * The overlap close has to match; a gap past the tolerance means the series
- * are not comparable and nothing is changed. Running it again on an already
- * patched series only applies the new delta, including a volume jump after
- * the close when the last print itself barely moved.
+ * A hole in the middle of the cache is filled too: Yahoo sometimes drops a
+ * finished day whose close is still null, and the next session is already on
+ * the file. Only the latest cached session is revised; older bars stay as
+ * Yahoo wrote them. The overlap close has to match; a gap past the tolerance
+ * means the series are not comparable and nothing is changed. Running it
+ * again on an already patched series only applies the new delta, including a
+ * volume jump after the close when the last print itself barely moved.
  */
 export function appendMissingSessions(
   daily: readonly Candle[],
@@ -165,12 +168,15 @@ export function appendMissingSessions(
   const nextDaily = daily.map((bar) => ({ ...bar }));
   const indexByKey = new Map<string, number>();
   nextDaily.forEach((bar, index) => indexByKey.set(nyDateKey(bar.time), index));
+  const firstKey = nyDateKey(nextDaily[0].time);
   const lastKey = nyDateKey(nextDaily[nextDaily.length - 1].time);
   const todayKey = nyDateKey(now);
   const added: string[] = [];
   const touched = new Set<number>();
 
-  const keys = [...incoming.keys()].filter((key) => key >= lastKey).sort();
+  // Include dates before the last cached bar so a dropped session in the
+  // middle can be restored. Do not prepend history from before the cache.
+  const keys = [...incoming.keys()].filter((key) => key >= firstKey).sort();
   for (const key of keys) {
     const item = incoming.get(key);
     if (!item) continue;
@@ -187,6 +193,9 @@ export function appendMissingSessions(
       touched.add(nyWeekOpenFromInstant(candle.time));
       continue;
     }
+    // Older sessions stay on the Yahoo print. A small Tencent drift there
+    // must not rewrite the history the factors already scored.
+    if (key < lastKey) continue;
     if (!moved(nextDaily[index], candle)) continue;
     nextDaily[index] = { ...candle, time: nextDaily[index].time };
     added.push(key);
@@ -194,6 +203,7 @@ export function appendMissingSessions(
   }
 
   if (!added.length) return unchanged(true);
+  nextDaily.sort((left, right) => left.time - right.time);
   let nextWeekly = weekly.map((bar) => ({ ...bar }));
   for (const weekOpen of touched) nextWeekly = applyWeek(nextWeekly, nextDaily, weekOpen, daily);
   return { daily: nextDaily, weekly: nextWeekly, added, anchored: true };
