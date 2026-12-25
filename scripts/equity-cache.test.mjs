@@ -139,6 +139,51 @@ describe("yahoo close prints", () => {
     expect(bars).toEqual([traded]);
   });
 
+  it("folds a 13:00 early-close auction into the last 5m, 15m, and 30m bars", () => {
+    const five = [at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.2, 345.74, 1_212_784];
+    const fiveAuction = [at("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.6, 345.6, 4_021_394];
+    expect(normalizeYahooBars([five, fiveAuction], "5m")).toEqual([
+      [at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.2, 345.6, 1_212_784 + 4_021_394],
+    ]);
+    const quarter = [at("2026-12-24T17:45:00Z"), 344.86, 345.83, 344.82, 345.74, 1_904_901];
+    const quarterAuction = [at("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.22, 345.22, 4_021_394];
+    expect(normalizeYahooBars([quarter, quarterAuction], "15m")).toEqual([
+      [at("2026-12-24T17:45:00Z"), 344.86, 345.83, 344.82, 345.22, 1_904_901 + 4_021_394],
+    ]);
+    const half = [at("2026-12-24T17:30:00Z"), 344.96, 345.83, 344.46, 345.74, 2_432_504];
+    const halfAuction = [at("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.15, 345.15, 4_021_394];
+    expect(normalizeYahooBars([half, halfAuction], "30m")).toEqual([
+      [at("2026-12-24T17:30:00Z"), 344.96, 345.83, 344.46, 345.15, 2_432_504 + 4_021_394],
+    ]);
+  });
+
+  it("folds a 13:00 auction into the 12:30 hour and still keeps a restamped 13:00 hour", () => {
+    const lastHour = [at("2026-12-24T17:30:00Z"), 344.96, 345.83, 344.46, 345.74, 2_432_446];
+    const auction = [at("2026-12-24T18:00:00Z"), 345.67, 345.99, 344.95, 345.9, 4_021_394];
+    expect(normalizeYahooBars([lastHour, auction], "1h")).toEqual([
+      [at("2026-12-24T17:30:00Z"), 344.96, 345.99, 344.46, 345.9, 2_432_446 + 4_021_394],
+    ]);
+    const prior = [at("2026-11-27T16:30:00Z"), 356.92, 358.55, 356.86, 357.99, 3_226_693];
+    const restamped = [at("2026-11-27T18:00:00Z"), 358.02, 359.07, 357.46, 358.75, 1_200_000];
+    expect(normalizeYahooBars([prior, restamped], "1h")).toEqual([prior, restamped]);
+  });
+
+  it("does not fold a 13:00 auction into the previous session", () => {
+    const friday = [at("2026-12-23T20:55:00Z"), 342.19, 342.64, 342.05, 342.34, 2_125_164];
+    const auction = [at("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.6, 345.6, 4_021_394];
+    expect(normalizeYahooBars([friday, auction], "5m")).toEqual([friday]);
+  });
+
+  it("folds a 13:00 auction that already sits ahead of the next session", () => {
+    const traded = [at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.2, 345.74, 1_212_784];
+    const auction = [at("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.6, 345.6, 4_021_394];
+    const monday = [at("2026-12-28T14:30:00Z"), 346, 347, 345, 346.5, 1_000];
+    expect(normalizeYahooBars([traded, auction, monday], "5m")).toEqual([
+      [at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.2, 345.6, 1_212_784 + 4_021_394],
+      monday,
+    ]);
+  });
+
   it("drops a daylight-saving early-close print stamped at 13:00 New York", () => {
     const traded = [at("2028-07-03T16:55:00Z"), 100, 101, 99, 100.5, 20];
     const bars = normalizeYahooBars([traded, [at("2028-07-03T17:00:00Z"), 100.4, 101.2, 100.1, 100.8, 0]], "5m");

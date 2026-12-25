@@ -22,6 +22,20 @@ describe("yahoo candles", () => {
     expect(candles[0].volume).toBe(152_627_000 + 57_286_999);
   });
 
+  it("folds a published 13:00 early-close auction back into the last cash bar", () => {
+    const candles = rowsToCandles(
+      [
+        [Date.parse("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.2, 345.74, 1_212_784],
+        [Date.parse("2026-12-24T18:00:00Z"), 345.67, 345.78, 345.6, 345.6, 4_021_394],
+      ],
+      "5m",
+    );
+    expect(candles).toHaveLength(1);
+    expect(candles[0].time).toBe(Date.parse("2026-12-24T17:55:00Z"));
+    expect(candles[0].close).toBeCloseTo(345.6);
+    expect(candles[0].volume).toBe(1_212_784 + 4_021_394);
+  });
+
   it("fills a null daily close from the chart price", () => {
     const parsed = parseYahooChart(
       {
