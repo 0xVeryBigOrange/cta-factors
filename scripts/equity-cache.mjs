@@ -190,16 +190,19 @@ function isYahooWeekOpen(utcMs) {
 }
 
 /**
- * Yahoo leaves a zero-volume quote on the cash close (16:00, or 13:00 on a
- * published early close). On 5m/15m/30m the quote can sit one bar after the
- * last trade, or further out when the bars in between have a null open and
- * were already skipped. Once the next session is appended it is no longer
- * the final row, so a tail-only check keeps it.
+ * Yahoo leaves a quote on the cash close (16:00, or 13:00 on a published
+ * early close). The quote is often volume 0, but on 2026-12-24 half the
+ * universe kept a 13:00 bar whose volume was the closing auction. On
+ * 5m/15m/30m that stamp is not a real interval: the cash session has already
+ * ended. The bar can sit one step after the last trade, or further out when
+ * the bars in between have a null open and were already skipped. Once the
+ * next session is appended it is no longer the final row, so a tail-only
+ * check keeps it.
  * The early-close 1h bar is different: the last hour is restamped onto 13:00
  * and the gap is longer than one hour. That bar stays.
  */
 function isSessionCloseQuote(prev, bar, interval) {
-  if (bar.volume !== 0 || !(bar.time > prev.time)) return false;
+  if (!(bar.time > prev.time)) return false;
   const wall = nyParts(bar.time);
   const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
   if (closeMinute == null || wall.minutes < closeMinute) return false;
@@ -210,8 +213,29 @@ function isSessionCloseQuote(prev, bar, interval) {
   return true;
 }
 
+function sameNyDay(leftMs, rightMs) {
+  const left = nyParts(leftMs);
+  const right = nyParts(rightMs);
+  return left.year === right.year && left.month === right.month && left.day === right.day;
+}
+
+/** Fold a close-stamped auction print into the last real bar of that session. */
+function foldCloseAuction(prev, bar) {
+  if (bar.high != null && bar.high > prev.high) prev.high = bar.high;
+  if (bar.low != null && bar.low < prev.low) prev.low = bar.low;
+  if (bar.close != null && bar.close > 0) {
+    prev.close = bar.close;
+    if (bar.close > prev.high) prev.high = bar.close;
+    if (bar.close < prev.low) prev.low = bar.close;
+  }
+  if (bar.volume > 0) prev.volume += bar.volume;
+}
+
 function stripSessionCloseQuotes(points, interval) {
-  if (!INTERVAL_MS[interval] || points.length < 2) return null;
+  // Daily bars open at 09:30 and a split weekly bar can be stamped at 16:00.
+  // Close-quote stripping is only for the cash-session intraday grid.
+  const intraday = interval === "5m" || interval === "15m" || interval === "30m" || interval === "1h" || interval === "60m";
+  if (!intraday || points.length < 2) return null;
   const kept = [];
   let tail = null;
   for (let i = 0; i < points.length; i++) {
@@ -219,7 +243,11 @@ function stripSessionCloseQuotes(points, interval) {
     const prev = kept[kept.length - 1];
     if (prev && isSessionCloseQuote(prev, bar, interval)) {
       const isTail = i === points.length - 1;
-      if (!isTail && prev.close == null && bar.close != null && bar.close > 0) {
+      // A zero-volume quote is only a price. The closing auction is real
+      // volume stamped on the close, so it belongs on the last traded bar.
+      if (bar.volume > 0 && sameNyDay(prev.time, bar.time)) {
+        foldCloseAuction(prev, bar);
+      } else if (!isTail && prev.close == null && bar.close != null && bar.close > 0) {
         prev.close = bar.close;
         if (bar.close > prev.high) prev.high = bar.close;
         if (bar.close < prev.low) prev.low = bar.close;
@@ -243,8 +271,10 @@ function isFlatPrint(bar) {
  * print of the last price (flat, or with a high/low and stamped at 16:00 or a
  * 13:00 early close), and leaves the current session as its own weekly bar
  * stamped at the quote time instead of folding it into Monday's candle.
- * The close print stays in the history after the next session arrives; those
- * older prints are removed on the same rule as a trailing one.
+ * On a half day the 13:00 stamp can also carry the closing-auction volume;
+ * that print is folded into the last real bar of the same session and then
+ * dropped. The close print stays in the history after the next session
+ * arrives; those older prints are removed on the same rule as a trailing one.
  * Rows are chronological `[time, open, high, low, close, volume]`; close may be null.
  */
 export function normalizeYahooBars(rows, interval, regularMarketPrice) {
