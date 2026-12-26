@@ -350,7 +350,8 @@ describe("session volume", () => {
       { "1h": intraday, "1d": [bar("2026-11-27T14:30:00Z", 100)] },
       at("2026-11-27T17:30:00Z"),
     );
-    expect(during["1h"]).toBe(intraday);
+    expect(during["1h"].map((row) => row[0])).toEqual([at("2026-11-27T14:30:00Z"), at("2026-11-27T17:30:00Z")]);
+    expect(during["1h"].map((row) => row[5])).toEqual([30, 270]);
     const after = reconcileEquityVolumes(
       { "1h": intraday, "1d": [bar("2026-11-27T14:30:00Z", 100)] },
       at("2026-11-27T18:30:00Z"),
@@ -422,8 +423,10 @@ describe("session volume", () => {
     const hours = [bar("2026-11-27T16:30:00Z", 3_000_000), bar("2026-11-27T18:00:00Z", 0)];
     const thirty = [bar("2026-11-27T17:30:00Z", 3_700_000)];
     const daily = [bar("2026-11-27T14:30:00Z", 20_000_000)];
-    const series = { "30m": thirty, "1h": hours, "1d": daily };
-    expect(reconcileEquityVolumes(series, at("2026-11-27T19:00:00Z"))).toBe(series);
+    const series = reconcileEquityVolumes({ "30m": thirty, "1h": hours, "1d": daily }, at("2026-11-27T19:00:00Z"));
+    expect(series["1h"][1][0]).toBe(at("2026-11-27T17:30:00Z"));
+    expect(series["1h"][1][5]).toBe(3_700_000);
+    expect(series["30m"]).toBe(thirty);
   });
 
   it("fills a finished hour Yahoo left at zero from the 30-minute bars inside it", () => {
@@ -490,11 +493,15 @@ describe("session volume", () => {
     expect(reconcileEquityVolumes(series, at("2026-12-01T21:30:00Z"))["1h"]).toBe(series["1h"]);
   });
 
-  it("leaves the 13:00 early-close stamp at zero when a bar is stamped on the close", () => {
+  it("leaves the restamped early-close hour at zero when the only child is stamped on the close", () => {
     const hours = [bar("2026-11-27T18:00:00Z", 0)];
     const thirty = [bar("2026-11-27T18:00:00Z", 500_000)];
-    const series = { "1h": hours, "30m": thirty, "1d": [bar("2026-11-27T14:30:00Z", 20_000_000)] };
-    expect(reconcileEquityVolumes(series, at("2026-11-27T19:00:00Z"))).toBe(series);
+    const series = reconcileEquityVolumes(
+      { "1h": hours, "30m": thirty, "1d": [bar("2026-11-27T14:30:00Z", 20_000_000)] },
+      at("2026-11-27T19:00:00Z"),
+    );
+    expect(series["1h"]).toEqual([[at("2026-11-27T17:30:00Z"), 10, 11, 9, 10.5, 0]]);
+    expect(series["30m"]).toBe(thirty);
   });
 
   it("uses 15-minute bars when a 30-minute slot is missing", () => {
@@ -534,6 +541,70 @@ describe("session volume", () => {
       at("2026-06-15T21:00:00Z"),
     );
     expect(summer["1h"][0][5]).toBe(6_000_000);
+  });
+});
+
+describe("early-close hourly restamp", () => {
+  const at = (iso) => Date.parse(iso);
+  const ohlc = (iso, open, high, low, close, volume) => [at(iso), open, high, low, close, volume];
+
+  it("moves Yahoo's 13:00 half-day hour back to 12:30 and rebuilds it from complete 5-minute bars", () => {
+    const five = [
+      ohlc("2026-12-24T17:30:00Z", 344.96, 345.03, 344.61, 344.70, 210_705),
+      ohlc("2026-12-24T17:35:00Z", 344.70, 344.74, 344.46, 344.47, 141_499),
+      ohlc("2026-12-24T17:40:00Z", 344.47, 344.85, 344.46, 344.85, 175_358),
+      ohlc("2026-12-24T17:45:00Z", 344.86, 345.14, 344.82, 345.00, 225_168),
+      ohlc("2026-12-24T17:50:00Z", 344.86, 345.45, 344.75, 345.38, 466_932),
+      ohlc("2026-12-24T17:55:00Z", 345.39, 345.83, 345.20, 345.74, 1_212_784),
+    ];
+    const hours = [
+      ohlc("2026-12-24T16:30:00Z", 344.89, 345.16, 344.54, 344.97, 1_648_987),
+      ohlc("2026-12-24T18:00:00Z", 344.96, 345.83, 344.46, 345.15, 0),
+    ];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 343.58, 345.83, 342.60, 345.67, 12_929_900)] },
+      at("2026-12-24T19:00:00Z"),
+    );
+    expect(series["1h"][1]).toEqual([
+      at("2026-12-24T17:30:00Z"),
+      344.96,
+      345.83,
+      344.46,
+      345.74,
+      210_705 + 141_499 + 175_358 + 225_168 + 466_932 + 1_212_784,
+    ]);
+    expect(series["5m"]).toBe(five);
+  });
+
+  it("does not rebuild the half-day hour from a 5-minute grid that stops at 12:45", () => {
+    const five = [
+      ohlc("2026-12-24T17:30:00Z", 740.22, 740.29, 739.59, 739.78, 448_923),
+      ohlc("2026-12-24T17:35:00Z", 739.76, 739.92, 739.38, 739.52, 402_345),
+      ohlc("2026-12-24T17:40:00Z", 739.53, 739.54, 738.86, 739.11, 1_012_956),
+      ohlc("2026-12-24T17:45:00Z", 739.12, 739.31, 739.05, 739.30, 130_477),
+    ];
+    const thirty = [ohlc("2026-12-24T17:30:00Z", 740.22, 740.29, 738.86, 739.30, 1_994_701)];
+    const hours = [ohlc("2026-12-24T18:00:00Z", 740.22, 740.32, 738.86, 738.96, 0)];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "30m": thirty, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 736.62, 740.47, 736.27, 740.23, 27_997_500)] },
+      at("2026-12-26T01:00:00Z"),
+    );
+    expect(series["1h"]).toEqual([[at("2026-12-24T17:30:00Z"), 740.22, 740.32, 738.86, 738.96, 0]]);
+  });
+
+  it("rebuilds a historical half-day hour from 30-minute bars after the 5-minute window has rolled off", () => {
+    const hours = [
+      ohlc("2026-11-27T16:30:00Z", 356.92, 358.55, 356.86, 357.99, 3_226_693),
+      ohlc("2026-11-27T18:00:00Z", 358.02, 359.07, 357.46, 358.75, 0),
+      ohlc("2026-11-30T14:30:00Z", 359.05, 359.44, 355.35, 356.14, 6_782_608),
+    ];
+    const thirty = [ohlc("2026-11-27T17:30:00Z", 358.02, 359.07, 357.46, 358.70, 3_742_467)];
+    const series = reconcileEquityVolumes(
+      { "30m": thirty, "1h": hours, "1d": [ohlc("2026-11-27T14:30:00Z", 358.40, 359.07, 355.64, 358.75, 20_000_000)] },
+      at("2026-12-24T19:00:00Z"),
+    );
+    expect(series["1h"][1]).toEqual([at("2026-11-27T17:30:00Z"), 358.02, 359.07, 357.46, 358.70, 3_742_467]);
+    expect(series["1h"][2][0]).toBe(at("2026-11-30T14:30:00Z"));
   });
 });
 

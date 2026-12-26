@@ -247,6 +247,29 @@ describe("tencent minute hours", () => {
     const rows = prints(open, close, () => 10, (minute) => minute);
     expect(hoursFromTencentMinutes("20261225", rows)).toEqual([]);
   });
+
+  it("ends a half-day tape on the 12:30 hour and folds the 13:00 close into it", () => {
+    const earlyClose = 13 * 60;
+    const rows = prints(open, earlyClose, (minute) => 100 + (minute - open) * 0.01, (minute) => (minute - open + 1) * 1000);
+    const hours = hoursFromTencentMinutes("20261224", rows);
+    expect(hours.map((bar) => bar.time)).toEqual([
+      Date.parse("2026-12-24T14:30:00Z"),
+      Date.parse("2026-12-24T15:30:00Z"),
+      Date.parse("2026-12-24T16:30:00Z"),
+      Date.parse("2026-12-24T17:30:00Z"),
+    ]);
+    expect(hours[3].close).toBeCloseTo(100 + (earlyClose - open) * 0.01);
+  });
+
+  it("folds the minute after the cash close, where Tencent prints the official close", () => {
+    const earlyClose = 13 * 60;
+    const rows = prints(open, earlyClose, () => 740.11, (minute) => (minute - open + 1) * 1000);
+    rows.push({ minute: earlyClose + 1, price: 740.23, volume: 27_997_541 });
+    rows.push({ minute: earlyClose + 2, price: 741.00, volume: 28_000_000 });
+    const hours = hoursFromTencentMinutes("20261224", rows);
+    expect(hours[hours.length - 1].close).toBeCloseTo(740.23);
+    expect(hours[hours.length - 1].high).toBeCloseTo(740.23);
+  });
 });
 
 describe("append missing equity hours", () => {
@@ -323,5 +346,69 @@ describe("append missing equity hours", () => {
     );
     expect(again.added).toEqual([]);
     expect(again.hourly[0]).toBe(tape[0]);
+  });
+
+  it("replaces Yahoo's zero-volume 13:00 half-day hour with the tape's 12:30 bar", () => {
+    const yahooHalf = [
+      bar("2026-12-24T16:30:00Z", 344.89, 345.16, 344.54, 344.97, 1_648_987),
+      bar("2026-12-24T18:00:00Z", 344.96, 345.83, 344.46, 345.15, 0),
+    ];
+    const tapeHalf = [
+      bar("2026-12-24T16:30:00Z", 344.89, 345.16, 344.54, 344.97, 1_640_000),
+      bar("2026-12-24T17:30:00Z", 344.96, 345.83, 344.46, 345.67, 2_432_446),
+    ];
+    const patched = appendMissingHours(
+      yahooHalf,
+      tapeHalf,
+      Date.parse("2026-12-26T01:00:00Z"),
+      Date.parse("2026-12-25T22:52:00Z"),
+      true,
+    );
+    expect(patched.hourly).toHaveLength(2);
+    expect(patched.hourly[1].time).toBe(Date.parse("2026-12-24T17:30:00Z"));
+    expect(patched.hourly[1].close).toBeCloseTo(345.67);
+    expect(patched.hourly[1].volume).toBe(2_432_446);
+    expect(patched.hourly[0].close).toBeCloseTo(344.97);
+  });
+
+  it("does not reject the tape when the unfinished 13:00 close is off the overlap", () => {
+    const yahooHalf = [
+      bar("2026-12-24T16:30:00Z", 142.37, 143.57, 141.96, 142.37, 19_828_018),
+      bar("2026-12-24T18:00:00Z", 142.37, 142.38, 140.34, 140.85, 0),
+    ];
+    const tapeHalf = [
+      bar("2026-12-24T16:30:00Z", 142.37, 143.57, 141.96, 142.37, 19_800_000),
+      bar("2026-12-24T17:30:00Z", 142.37, 142.38, 140.34, 141.83, 16_286_516),
+    ];
+    const patched = appendMissingHours(
+      yahooHalf,
+      tapeHalf,
+      Date.parse("2026-12-26T01:00:00Z"),
+      Date.parse("2026-12-25T22:52:00Z"),
+      true,
+    );
+    expect(patched.hourly[1].close).toBeCloseTo(141.83);
+    expect(patched.hourly[1].time).toBe(Date.parse("2026-12-24T17:30:00Z"));
+  });
+
+  it("replaces a rebuilt half-day hour with the tape so the official close is kept", () => {
+    const yahooHalf = [
+      bar("2026-12-24T16:30:00Z", 344.89, 345.16, 344.54, 344.97, 1_648_987),
+      bar("2026-12-24T17:30:00Z", 344.96, 345.83, 344.46, 345.74, 2_432_446),
+    ];
+    const tapeHalf = [
+      bar("2026-12-24T16:30:00Z", 344.89, 345.16, 344.54, 344.97, 1_640_000),
+      bar("2026-12-24T17:30:00Z", 344.96, 345.83, 344.46, 345.67, 2_470_461),
+    ];
+    const patched = appendMissingHours(
+      yahooHalf,
+      tapeHalf,
+      Date.parse("2026-12-26T01:00:00Z"),
+      Date.parse("2026-12-25T22:52:00Z"),
+      true,
+    );
+    expect(patched.hourly[1].close).toBeCloseTo(345.67);
+    expect(patched.hourly[1].volume).toBe(2_470_461);
+    expect(patched.hourly[0].close).toBeCloseTo(344.97);
   });
 });
