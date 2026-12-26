@@ -1,5 +1,5 @@
 import type { Candle } from "../types";
-import { nyseCashCloseMinute } from "../../scripts/equity-cache.mjs";
+import { nyseCashCloseMinute, yahooEarlyCloseHourAlias } from "../../scripts/equity-cache.mjs";
 import { nyCashCloseUtc, nyDateKey, nySessionOpenUtc, nyWeekOpenFromInstant } from "./freshness";
 
 /** Source label after a Tencent daily bar is spliced onto the Yahoo cache. */
@@ -231,8 +231,10 @@ function hourMoved(before: Candle, after: Candle): boolean {
  * `date` is `YYYYMMDD`. Each print is `{ minute, price, volume }` where
  * `minute` is minutes from midnight in New York and `volume` is cumulative
  * from the open. Hours open at 09:30, 10:30, … and the 16:00 (or 13:00 early
- * close) print stays on the last hour. A bucket with fewer than 80% of its
- * minutes is left out. A holiday returns nothing.
+ * close) print stays on the last hour. Tencent writes the official close and
+ * the auction volume on the following minute, so that one print is folded in
+ * as well. A bucket with fewer than 80% of its minutes is left out. A holiday
+ * returns nothing.
  */
 export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePrint[]): Candle[] {
   if (!/^\d{8}$/.test(date)) return [];
@@ -256,7 +258,7 @@ export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePr
   const lastStart = OPEN_MINUTE + Math.floor((closeMinute - 1 - OPEN_MINUTE) / 60) * 60;
   for (const row of minutes) {
     if (!Number.isFinite(row.minute) || !(row.price > 0)) continue;
-    if (row.minute < OPEN_MINUTE || row.minute > closeMinute) continue;
+    if (row.minute < OPEN_MINUTE || row.minute > closeMinute + 1) continue;
     const start = row.minute >= closeMinute ? lastStart : OPEN_MINUTE + Math.floor((row.minute - OPEN_MINUTE) / 60) * 60;
     const volume = Number.isFinite(row.volume) ? row.volume : previous;
     const delta = volume >= previous ? volume - previous : 0;
@@ -310,7 +312,19 @@ export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePr
  * hour can still be appended. Only the tail hour is revised, and only when
  * `fetchedAt` falls inside it. Earlier hours keep Yahoo's high and low.
  * An hour is appended only after it has ended (the last hour ends at the cash close).
+ * Yahoo's half-day hour is often stamped at 13:00 while the minute tape opens
+ * it at 12:30. Those two stamps are the same hour. A finished half-day tail is
+ * replaced from the tape even when the cache was fetched after the close.
  */
+function hourTapeTime(barTime: number): number {
+  return yahooEarlyCloseHourAlias(barTime) ?? barTime;
+}
+
+function isEarlyCloseLastHour(barTime: number): boolean {
+  if (yahooEarlyCloseHourAlias(barTime) != null) return true;
+  return yahooEarlyCloseHourAlias(barTime + 30 * 60_000) === barTime;
+}
+
 export function appendMissingHours(
   hourly: readonly Candle[],
   additions: readonly Candle[],
@@ -330,9 +344,12 @@ export function appendMissingHours(
   let matched = false;
   for (let index = hourly.length - 1; index >= 0; index -= 1) {
     const bar = hourly[index];
-    const other = byTime.get(bar.time);
+    const other = byTime.get(hourTapeTime(bar.time));
     if (!other) continue;
-    if (fetchedAt > 0 && fetchedAt < hourEndUtc(bar.time)) continue;
+    if (fetchedAt > 0 && fetchedAt < hourEndUtc(hourTapeTime(bar.time))) continue;
+    // A zero-volume half-day print is not a finished Yahoo hour. Check the
+    // previous overlap instead of rejecting the tape on that close.
+    if (!(bar.volume > 0) && isEarlyCloseLastHour(bar.time)) continue;
     if (relativeGap(other.close, bar.close) > SESSION_CLOSE_TOLERANCE) return unchanged();
     matched = true;
     break;
@@ -342,12 +359,19 @@ export function appendMissingHours(
   const next = hourly.map((bar) => ({ ...bar }));
   const added: string[] = [];
   const last = next[next.length - 1];
-  const tail = byTime.get(last.time);
-  const tailEnd = hourEndUtc(last.time);
+  const tapeTime = hourTapeTime(last.time);
+  const tail = byTime.get(tapeTime);
+  const tailEnd = hourEndUtc(tapeTime);
   const wasPartial = fetchedAt > 0 && fetchedAt < tailEnd;
-  if (tail && wasPartial && now >= tailEnd && hourMoved(last, tail)) {
-    next[next.length - 1] = { ...tail, time: last.time };
-    added.push(new Date(last.time).toISOString());
+  const emptyTail = !(last.volume > 0);
+  const halfDayTail = isEarlyCloseLastHour(tapeTime);
+  if (
+    tail &&
+    now >= tailEnd &&
+    (halfDayTail || ((wasPartial || emptyTail || tapeTime !== last.time) && hourMoved(last, tail)))
+  ) {
+    next[next.length - 1] = { ...tail, time: tapeTime };
+    added.push(new Date(tapeTime).toISOString());
   }
   const lastTime = next[next.length - 1].time;
   const later = [...byTime.values()].filter((bar) => bar.time > lastTime).sort((a, b) => a.time - b.time);

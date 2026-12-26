@@ -183,6 +183,19 @@ export function nyseCashCloseMinute(year, month, day) {
   return CLOSE_MINUTE;
 }
 
+/**
+ * Yahoo stamps the half-day 12:30–13:00 hour at 13:00. Tencent and the cash
+ * grid open that hour at 12:30. Returns the 12:30 open, or null when `utcMs`
+ * is not that restamped close.
+ */
+export function yahooEarlyCloseHourAlias(utcMs) {
+  if (!Number.isFinite(utcMs)) return null;
+  const parts = nyParts(utcMs);
+  if (nyseCashCloseMinute(parts.year, parts.month, parts.day) !== EARLY_CLOSE_MINUTE) return null;
+  if (parts.minutes !== EARLY_CLOSE_MINUTE) return null;
+  return nyCivilToUtc(parts.year, parts.month, parts.day, EARLY_CLOSE_MINUTE - 30);
+}
+
 /** Monday 00:00 America/New_York, which is where Yahoo stamps a weekly bar. */
 function isYahooWeekOpen(utcMs) {
   const parts = nyParts(utcMs);
@@ -560,8 +573,9 @@ function childStepMs(key) {
 
 /**
  * How many child bars belong in a cash hour. The 15:30 hour ends at 16:00, so
- * it holds one 30-minute bar, not two. A 13:00 early-close stamp opens on the
- * close itself and holds none.
+ * it holds one 30-minute bar, not two. After the early-close hour is restamped
+ * to 12:30, that half hour holds one 30-minute bar, two 15-minute bars, or six
+ * 5-minute bars.
  */
 function expectedChildCount(openMinute, closeMinute, stepMs) {
   const stepMin = stepMs / 60_000;
@@ -574,10 +588,168 @@ function expectedChildCount(openMinute, closeMinute, stepMs) {
   return count;
 }
 
-/** Sum of a complete child series inside [hour, hour + 1h). Null when the grid is short or empty. */
-function volumeFromChildren(series, hourTime) {
+function hourCloseUtc(hourTime) {
   const wall = nyParts(hourTime);
   const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
+  if (closeMinute == null) return hourTime + HOUR_MS;
+  const closeUtc = nyCivilToUtc(wall.year, wall.month, wall.day, closeMinute);
+  if (hourTime >= closeUtc) return hourTime;
+  return Math.min(hourTime + HOUR_MS, closeUtc);
+}
+
+function rowsInHour(rows, hourTime, endUtc) {
+  const found = [];
+  if (!Array.isArray(rows)) return found;
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null || time < hourTime || time >= endUtc) continue;
+    found.push(row);
+  }
+  return found;
+}
+
+function sessionHasFiveMinute(series, hourTime) {
+  const rows = series["5m"];
+  if (!Array.isArray(rows) || rows.length === 0) return false;
+  const day = nyParts(hourTime);
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null) continue;
+    const parts = nyParts(time);
+    if (parts.year === day.year && parts.month === day.month && parts.day === day.day) return true;
+  }
+  return false;
+}
+
+/**
+ * On a half day Yahoo sometimes leaves 12:50 and 12:55 empty. The 15-minute
+ * and 30-minute bars then stop at 12:45 as well. Filling the 12:30 hour from
+ * that short grid would freeze an unfinished close. When the 5-minute day is
+ * still in the file, require the 12:55 bar before trusting the children.
+ */
+function earlyCloseChildrenUsable(series, hourTime) {
+  const wall = nyParts(hourTime);
+  if (nyseCashCloseMinute(wall.year, wall.month, wall.day) !== EARLY_CLOSE_MINUTE) return true;
+  if (wall.minutes !== EARLY_CLOSE_MINUTE - 30) return true;
+  if (!sessionHasFiveMinute(series, hourTime)) return true;
+  const endUtc = hourCloseUtc(hourTime);
+  const expected = expectedChildCount(wall.minutes, EARLY_CLOSE_MINUTE, 5 * 60_000);
+  return rowsInHour(series["5m"], hourTime, endUtc).length >= expected;
+}
+
+function aggregateChildBars(rows) {
+  if (!rows.length) return null;
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  const open = finiteNumber(first[1]);
+  const close = finiteNumber(last[4]);
+  if (open == null || close == null || !(close > 0)) return null;
+  let high = open;
+  let low = open;
+  let volume = 0;
+  for (const row of rows) {
+    const rowHigh = finiteNumber(row[2]);
+    const rowLow = finiteNumber(row[3]);
+    const rowClose = finiteNumber(row[4]);
+    if (rowHigh != null) high = Math.max(high, rowHigh);
+    if (rowLow != null) low = Math.min(low, rowLow);
+    if (rowClose != null) {
+      high = Math.max(high, rowClose);
+      low = Math.min(low, rowClose);
+    }
+    volume += Math.max(0, finiteNumber(row[5]) ?? 0);
+  }
+  high = Math.max(high, open, close);
+  low = Math.min(low, open, close);
+  return [open, high, low, close, Math.round(volume)];
+}
+
+/** Rebuild the restamped 12:30 half-day hour from a complete child grid. */
+function rebuildEarlyCloseHour(series, hourTime, source) {
+  if (!earlyCloseChildrenUsable(series, hourTime)) {
+    const copy = source.slice();
+    copy[0] = hourTime;
+    return copy;
+  }
+  const wall = nyParts(hourTime);
+  const endUtc = hourCloseUtc(hourTime);
+  for (const key of ["5m", "15m", "30m"]) {
+    const step = childStepMs(key);
+    const expected = expectedChildCount(wall.minutes, EARLY_CLOSE_MINUTE, step);
+    if (expected <= 0) continue;
+    const children = rowsInHour(series[key], hourTime, endUtc);
+    if (children.length < expected) continue;
+    const aggregated = aggregateChildBars(children);
+    if (!aggregated) continue;
+    return [hourTime, aggregated[0], aggregated[1], aggregated[2], aggregated[3], aggregated[4] || source[5] || 0];
+  }
+  const copy = source.slice();
+  copy[0] = hourTime;
+  return copy;
+}
+
+function foldHourRow(target, source) {
+  const high = finiteNumber(source[2]);
+  const low = finiteNumber(source[3]);
+  const close = finiteNumber(source[4]);
+  if (high != null && high > target[2]) target[2] = high;
+  if (low != null && low < target[3]) target[3] = low;
+  if (close != null && close > 0) {
+    target[4] = close;
+    if (close > target[2]) target[2] = close;
+    if (close < target[3]) target[3] = close;
+  }
+  target[5] = Math.max(0, finiteNumber(target[5]) ?? 0) + Math.max(0, finiteNumber(source[5]) ?? 0);
+}
+
+/**
+ * Move Yahoo's 13:00 early-close hour back to 12:30. The 12:30 slot is a real
+ * cash hour; leaving the bar on the close keeps a zero-volume print whose
+ * close often disagrees with the last short bar and with the daily close.
+ * 2026-12-24 SPY's 13:00 hour closed at 738.96 while the daily close was 740.23,
+ * and that print became the 4-hour close. When the 5-minute grid reaches 12:55,
+ * or that day has already rolled out of the 5-minute window, the hour is
+ * rebuilt from the short bars. A half-finished 5-minute tail is left for
+ * Tencent's minute tape.
+ */
+function restoreEarlyCloseHours(series) {
+  const hours = series?.["1h"];
+  if (!Array.isArray(hours) || hours.length === 0) return series;
+  const next = [];
+  let changed = false;
+  for (const row of hours) {
+    if (!Array.isArray(row)) {
+      next.push(row);
+      continue;
+    }
+    const time = finiteNumber(row[0]);
+    const alias = time == null ? null : yahooEarlyCloseHourAlias(time);
+    if (alias == null) {
+      next.push(row);
+      continue;
+    }
+    changed = true;
+    const prev = next[next.length - 1];
+    if (Array.isArray(prev) && finiteNumber(prev[0]) === alias) {
+      const copy = prev.slice();
+      foldHourRow(copy, row);
+      next[next.length - 1] = copy;
+      continue;
+    }
+    next.push(rebuildEarlyCloseHour(series, alias, row));
+  }
+  if (!changed) return series;
+  return { ...series, "1h": next };
+}
+
+/** Sum of a complete child series inside [hour, hour + 1h). Null when the grid is short or empty. */
+function volumeFromChildren(series, hourTime) {
+  if (!earlyCloseChildrenUsable(series, hourTime)) return null;
+  const wall = nyParts(hourTime);
+  const closeMinute = nyseCashCloseMinute(wall.year, wall.month, wall.day);
+  const endUtc = hourCloseUtc(hourTime);
   for (const key of CHILD_VOLUME_KEYS) {
     const step = childStepMs(key);
     const expected = expectedChildCount(wall.minutes, closeMinute, step);
@@ -589,7 +761,7 @@ function volumeFromChildren(series, hourTime) {
     for (const row of rows) {
       if (!Array.isArray(row)) continue;
       const time = finiteNumber(row[0]);
-      if (time == null || time < hourTime || time >= hourTime + HOUR_MS) continue;
+      if (time == null || time < hourTime || time >= endUtc) continue;
       count += 1;
       sum += Math.max(0, finiteNumber(row[5]) ?? 0);
     }
@@ -618,8 +790,9 @@ function dailyVolumeByDate(series) {
  * Yahoo sometimes stores a finished hour at volume 0 while the 30-minute bars
  * inside it are normal. On 2026-12-11 the NVDA 09:30 hour was 0 and the two
  * 30-minute bars summed to 72.4M, which is what the other hours match.
- * The early-close bar stamped at 13:00 has no child bars and stays 0, so it
- * is still not a parent. An hour that has not ended is left alone.
+ * The early-close hour is restamped to 12:30 first. A 5-minute day that stops
+ * before 12:55 is left at 0 so a short 30-minute bar does not freeze the hour.
+ * An hour that has not ended is left alone.
  * Filling happens after the daily scale. A restore that would push that day's
  * hour sum over 1.5× the daily total is skipped: on 2026-11-16 the NVDA 13:30
  * hour was 16.8M short, and adding it would have taken the day from 1.49× to
@@ -645,7 +818,7 @@ function fillZeroHourVolume(series, now) {
     const time = finiteNumber(row[0]);
     const volume = finiteNumber(row[5]);
     if (time == null || volume == null || volume > 0) continue;
-    if (now < time + HOUR_MS) continue;
+    if (now < hourCloseUtc(time)) continue;
     const restored = volumeFromChildren(series, time);
     if (restored == null) continue;
     const parts = nyParts(time);
@@ -672,5 +845,5 @@ function fillZeroHourVolume(series, now) {
  */
 export function reconcileEquityVolumes(series, now = Date.now()) {
   if (!series || typeof series !== "object") return series;
-  return fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(series, now), now), now);
+  return fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(restoreEarlyCloseHours(series), now), now), now);
 }
