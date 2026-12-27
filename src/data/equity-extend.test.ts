@@ -265,10 +265,24 @@ describe("tencent minute hours", () => {
     const earlyClose = 13 * 60;
     const rows = prints(open, earlyClose, () => 740.11, (minute) => (minute - open + 1) * 1000);
     rows.push({ minute: earlyClose + 1, price: 740.23, volume: 27_997_541 });
-    rows.push({ minute: earlyClose + 2, price: 741.00, volume: 28_000_000 });
+    rows.push({ minute: earlyClose + 2, price: 740.23, volume: 27_997_541 });
+    rows.push({ minute: earlyClose + 3, price: 741.00, volume: 28_000_000 });
     const hours = hoursFromTencentMinutes("20261224", rows);
     expect(hours[hours.length - 1].close).toBeCloseTo(740.23);
     expect(hours[hours.length - 1].high).toBeCloseTo(740.23);
+  });
+
+  it("keeps folding a delayed official close until Tencent volume stops rising", () => {
+    const earlyClose = 13 * 60;
+    const rows = prints(open, earlyClose, () => 119.98, (minute) => (minute - open + 1) * 1000);
+    rows.push({ minute: earlyClose + 1, price: 119.97, volume: 8_106_895 });
+    rows.push({ minute: earlyClose + 2, price: 119.97, volume: 8_108_729 });
+    rows.push({ minute: earlyClose + 3, price: 120.04, volume: 9_224_696 });
+    rows.push({ minute: earlyClose + 4, price: 120.04, volume: 9_224_696 });
+    const hours = hoursFromTencentMinutes("20261224", rows);
+    expect(hours[hours.length - 1].close).toBeCloseTo(120.04);
+    expect(hours[hours.length - 1].high).toBeCloseTo(120.04);
+    expect(hours[hours.length - 1].volume).toBeGreaterThan(0);
   });
 });
 
