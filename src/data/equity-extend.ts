@@ -232,9 +232,11 @@ function hourMoved(before: Candle, after: Candle): boolean {
  * `minute` is minutes from midnight in New York and `volume` is cumulative
  * from the open. Hours open at 09:30, 10:30, … and the 16:00 (or 13:00 early
  * close) print stays on the last hour. Tencent writes the official close and
- * the auction volume on the following minute, so that one print is folded in
- * as well. A bucket with fewer than 80% of its minutes is left out. A holiday
- * returns nothing.
+ * the auction volume on a later minute: usually the next one, and on
+ * 2026-12-24 ORCL and PG at the third. Post-close prints stay on the last
+ * hour until cumulative volume stops rising, and no later than five minutes
+ * after the close. A bucket with fewer than 80% of its minutes is left out.
+ * A holiday returns nothing.
  */
 export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePrint[]): Candle[] {
   if (!/^\d{8}$/.test(date)) return [];
@@ -255,14 +257,20 @@ export function hoursFromTencentMinutes(date: string, minutes: readonly MinutePr
   };
   const buckets = new Map<number, Bucket>();
   let previous = 0;
+  let closeSettled = false;
   const lastStart = OPEN_MINUTE + Math.floor((closeMinute - 1 - OPEN_MINUTE) / 60) * 60;
   for (const row of minutes) {
     if (!Number.isFinite(row.minute) || !(row.price > 0)) continue;
-    if (row.minute < OPEN_MINUTE || row.minute > closeMinute + 1) continue;
+    if (row.minute < OPEN_MINUTE) continue;
+    if (row.minute > closeMinute) {
+      if (closeSettled || row.minute > closeMinute + 5) continue;
+    }
     const start = row.minute >= closeMinute ? lastStart : OPEN_MINUTE + Math.floor((row.minute - OPEN_MINUTE) / 60) * 60;
     const volume = Number.isFinite(row.volume) ? row.volume : previous;
+    const rose = volume > previous;
     const delta = volume >= previous ? volume - previous : 0;
     previous = Math.max(previous, volume);
+    if (row.minute > closeMinute && !rose) closeSettled = true;
     const bucket = buckets.get(start);
     if (!bucket) {
       buckets.set(start, {

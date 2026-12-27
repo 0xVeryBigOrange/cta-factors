@@ -576,7 +576,7 @@ describe("early-close hourly restamp", () => {
     expect(series["5m"]).toBe(five);
   });
 
-  it("does not rebuild the half-day hour from a 5-minute grid that stops at 12:45", () => {
+  it("settles a finished half-day hour from the daily close when 5-minute bars stop at 12:45", () => {
     const five = [
       ohlc("2026-12-24T17:30:00Z", 740.22, 740.29, 739.59, 739.78, 448_923),
       ohlc("2026-12-24T17:35:00Z", 739.76, 739.92, 739.38, 739.52, 402_345),
@@ -584,10 +584,34 @@ describe("early-close hourly restamp", () => {
       ohlc("2026-12-24T17:45:00Z", 739.12, 739.31, 739.05, 739.30, 130_477),
     ];
     const thirty = [ohlc("2026-12-24T17:30:00Z", 740.22, 740.29, 738.86, 739.30, 1_994_701)];
-    const hours = [ohlc("2026-12-24T18:00:00Z", 740.22, 740.32, 738.86, 738.96, 0)];
+    const hours = [
+      ohlc("2026-12-24T16:30:00Z", 740.26, 740.47, 738.93, 740.23, 4_401_612),
+      ohlc("2026-12-24T18:00:00Z", 740.22, 740.32, 738.86, 738.96, 0),
+    ];
     const series = reconcileEquityVolumes(
       { "5m": five, "30m": thirty, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 736.62, 740.47, 736.27, 740.23, 27_997_500)] },
       at("2026-12-26T01:00:00Z"),
+    );
+    expect(series["1h"][1]).toEqual([
+      at("2026-12-24T17:30:00Z"),
+      740.22,
+      740.32,
+      738.86,
+      740.23,
+      27_997_500 - 4_401_612,
+    ]);
+    expect(reconcileEquityVolumes(series, at("2026-12-26T01:00:00Z"))["1h"]).toBe(series["1h"]);
+  });
+
+  it("does not settle an unfinished half-day hour from a 5-minute grid that stops at 12:45", () => {
+    const five = [
+      ohlc("2026-12-24T17:30:00Z", 740.22, 740.29, 739.59, 739.78, 448_923),
+      ohlc("2026-12-24T17:45:00Z", 739.12, 739.31, 739.05, 739.30, 130_477),
+    ];
+    const hours = [ohlc("2026-12-24T18:00:00Z", 740.22, 740.32, 738.86, 738.96, 0)];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 736.62, 740.47, 736.27, 739.30, 20_000_000)] },
+      at("2026-12-24T17:50:00Z"),
     );
     expect(series["1h"]).toEqual([[at("2026-12-24T17:30:00Z"), 740.22, 740.32, 738.86, 738.96, 0]]);
   });

@@ -836,14 +836,116 @@ function fillZeroHourVolume(series, now) {
   return { ...series, "1h": next };
 }
 
+function dailyCloseByDate(series) {
+  const closes = new Map();
+  const daily = series["1d"];
+  if (!Array.isArray(daily)) return closes;
+  for (const row of daily) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    const close = finiteNumber(row[4]);
+    if (time == null || close == null || !(close > 0)) continue;
+    const parts = nyParts(time);
+    closes.set(dateKey(parts.year, parts.month, parts.day), close);
+  }
+  return closes;
+}
+
+/** Short bars that actually traded inside the half-day 12:30 hour, even when 12:55 is missing. */
+function partialEarlyCloseChild(series, hourTime) {
+  const endUtc = hourCloseUtc(hourTime);
+  for (const key of ["5m", "15m", "30m"]) {
+    const children = rowsInHour(series[key], hourTime, endUtc);
+    if (!children.length) continue;
+    const aggregated = aggregateChildBars(children);
+    if (aggregated) return aggregated;
+  }
+  return null;
+}
+
+function earlierHourVolume(hours, hourTime) {
+  const day = nyParts(hourTime);
+  const key = dateKey(day.year, day.month, day.day);
+  let sum = 0;
+  let saw = false;
+  for (const row of hours) {
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null || time >= hourTime) continue;
+    const parts = nyParts(time);
+    if (dateKey(parts.year, parts.month, parts.day) !== key) continue;
+    saw = true;
+    sum += Math.max(0, finiteNumber(row[5]) ?? 0);
+  }
+  return saw ? sum : null;
+}
+
+/**
+ * After a half day has closed, a 5-minute grid that stops at 12:45 still
+ * leaves Yahoo's 13:00 quote on the restamped 12:30 hour: volume 0, and a
+ * close that can sit a full percent off the daily print. 2026-12-24 SPY
+ * closed at 738.96 on that hour while the daily close was 740.23, and about
+ * half the universe kept the same hole. The official close is already on the
+ * daily bar. Earlier hours plus that daily total recover the last hour's
+ * volume, including the auction. An unfinished session is left alone so a
+ * live 12:45 print is not frozen as the close.
+ */
+function settleIncompleteEarlyCloseHours(series, now) {
+  const hours = series["1h"];
+  if (!Array.isArray(hours) || hours.length === 0) return series;
+  const dailyVolume = dailyVolumeByDate(series);
+  const dailyClose = dailyCloseByDate(series);
+  let next = null;
+  for (let index = 0; index < hours.length; index += 1) {
+    const row = hours[index];
+    if (!Array.isArray(row)) continue;
+    const time = finiteNumber(row[0]);
+    if (time == null) continue;
+    const wall = nyParts(time);
+    if (nyseCashCloseMinute(wall.year, wall.month, wall.day) !== EARLY_CLOSE_MINUTE) continue;
+    if (wall.minutes !== EARLY_CLOSE_MINUTE - 30) continue;
+    if (now < hourCloseUtc(time)) continue;
+    if (earlyCloseChildrenUsable(series, time) && (finiteNumber(row[5]) ?? 0) > 0) continue;
+    const key = dateKey(wall.year, wall.month, wall.day);
+    const child = partialEarlyCloseChild(series, time);
+    const officialClose = dailyClose.get(key);
+    const close = officialClose ?? (child ? child[3] : finiteNumber(row[4]));
+    if (close == null || !(close > 0)) continue;
+    let volume = Math.max(0, finiteNumber(row[5]) ?? 0);
+    if (!(volume > 0)) {
+      const earlier = earlierHourVolume(hours, time);
+      const officialVolume = dailyVolume.get(key);
+      if (earlier != null && officialVolume > earlier) {
+        const remainder = Math.round(officialVolume - earlier);
+        if (remainder > 0 && earlier + remainder <= officialVolume * SESSION_VOLUME_EXCESS) volume = remainder;
+      }
+      if (!(volume > 0) && child && child[4] > 0) volume = child[4];
+    }
+    const open = child ? child[0] : finiteNumber(row[1]);
+    const high = Math.max(finiteNumber(row[2]) ?? close, child ? child[1] : close, close, open ?? close);
+    const low = Math.min(finiteNumber(row[3]) ?? close, child ? child[2] : close, close, open ?? close);
+    const copy = [time, open ?? close, high, low, close, volume];
+    if (copy[1] === row[1] && copy[2] === row[2] && copy[3] === row[3] && copy[4] === row[4] && copy[5] === row[5]) continue;
+    if (!next) next = hours.slice();
+    next[index] = copy;
+  }
+  if (!next) return series;
+  return { ...series, "1h": next };
+}
+
 /**
  * Drop impossible short-bar volume, scale a finished session down to the
  * daily total, then restore a finished hour whose volume Yahoo left at 0.
  * The restore runs last and refuses a day it would push over the daily cap,
  * so a second pass does not scale the bars the first pass just wrote.
- * Daily and weekly rows stay. The same object comes back when nothing changes.
+ * A half-day hour whose 5-minute tail never arrived is settled from the
+ * daily close after that. Daily and weekly rows stay. The same object comes
+ * back when nothing changes.
  */
 export function reconcileEquityVolumes(series, now = Date.now()) {
   if (!series || typeof series !== "object") return series;
-  return fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(restoreEarlyCloseHours(series), now), now), now);
+  return settleIncompleteEarlyCloseHours(
+    fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(restoreEarlyCloseHours(series), now), now), now),
+    now,
+  );
 }
