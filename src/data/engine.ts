@@ -573,7 +573,9 @@ class Engine {
       const original = bundles.find((bundle) => bundle.tf === tf)?.candles ?? [];
       const rows = fixed[tf];
       if (!rows || rows === raw[tf]) return original;
-      return original.map((candle, index) => (candle.volume === rows[index][5] ? candle : { ...candle, volume: rows[index][5] }));
+      // Volume repair is not the only rewrite: a finished half day also moves
+      // the last cash close onto the daily print, and may restamp the hour.
+      return rowsToCandles(rows, tf);
     };
     const updatedAt = Date.now();
     const next = { ...this.series };

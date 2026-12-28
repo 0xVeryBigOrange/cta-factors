@@ -933,19 +933,79 @@ function settleIncompleteEarlyCloseHours(series, now) {
   return { ...series, "1h": next };
 }
 
+const EARLY_CLOSE_LAST_BAR_KEYS = ["5m", "15m", "30m", "1h"];
+
+/**
+ * After a half day has closed, Yahoo often leaves a 13:00 quote with volume 0.
+ * That print is dropped, and the official close stays on the daily bar only.
+ * 2026-12-24 AAPL's last 5-minute bar closed at 345.74 while the daily close
+ * was 345.67; SPY's 5-minute grid stopped at 12:45 and closed at 739.30 while
+ * the daily close was 740.23. The last cash bar of that session is the one
+ * that should carry the official close. Missing 12:50 and 12:55 bars are not
+ * invented, and volume stays as published. An unfinished half day is left
+ * alone so a live last print is not frozen as the close. Regular sessions
+ * keep their own last continuous print.
+ */
+function settleClosedEarlyCloseLastBars(series, now) {
+  const dailyClose = dailyCloseByDate(series);
+  if (!dailyClose.size) return series;
+  let changedSeries = series;
+  for (const key of EARLY_CLOSE_LAST_BAR_KEYS) {
+    const rows = changedSeries[key];
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+    const lastIndexByDate = new Map();
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (!Array.isArray(row)) continue;
+      const time = finiteNumber(row[0]);
+      if (time == null) continue;
+      const wall = nyParts(time);
+      if (nyseCashCloseMinute(wall.year, wall.month, wall.day) !== EARLY_CLOSE_MINUTE) continue;
+      lastIndexByDate.set(dateKey(wall.year, wall.month, wall.day), index);
+    }
+    let next = null;
+    for (const [session, index] of lastIndexByDate) {
+      const row = rows[index];
+      const time = finiteNumber(row[0]);
+      if (time == null) continue;
+      const wall = nyParts(time);
+      const closeUtc = nyCivilToUtc(wall.year, wall.month, wall.day, EARLY_CLOSE_MINUTE);
+      if (now < closeUtc) continue;
+      const official = dailyClose.get(session);
+      if (official == null || !(official > 0)) continue;
+      const close = finiteNumber(row[4]);
+      if (close != null && close === official) continue;
+      const open = finiteNumber(row[1]) ?? official;
+      const high = Math.max(finiteNumber(row[2]) ?? official, official, open, close ?? official);
+      const low = Math.min(finiteNumber(row[3]) ?? official, official, open, close ?? official);
+      const volume = Math.max(0, finiteNumber(row[5]) ?? 0);
+      if (!next) next = rows.slice();
+      next[index] = [time, open, high, low, official, volume];
+    }
+    if (!next) continue;
+    if (changedSeries === series) changedSeries = { ...series };
+    changedSeries[key] = next;
+  }
+  return changedSeries;
+}
+
 /**
  * Drop impossible short-bar volume, scale a finished session down to the
  * daily total, then restore a finished hour whose volume Yahoo left at 0.
  * The restore runs last and refuses a day it would push over the daily cap,
  * so a second pass does not scale the bars the first pass just wrote.
  * A half-day hour whose 5-minute tail never arrived is settled from the
- * daily close after that. Daily and weekly rows stay. The same object comes
- * back when nothing changes.
+ * daily close after that. Once that half day has closed, the last 5-minute
+ * through 1-hour bar of the session takes the same official close. Daily
+ * and weekly rows stay. The same object comes back when nothing changes.
  */
 export function reconcileEquityVolumes(series, now = Date.now()) {
   if (!series || typeof series !== "object") return series;
-  return settleIncompleteEarlyCloseHours(
-    fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(restoreEarlyCloseHours(series), now), now), now),
+  return settleClosedEarlyCloseLastBars(
+    settleIncompleteEarlyCloseHours(
+      fillZeroHourVolume(scaleSeriesToDaily(trimSeriesToHours(restoreEarlyCloseHours(series), now), now), now),
+      now,
+    ),
     now,
   );
 }

@@ -570,10 +570,11 @@ describe("early-close hourly restamp", () => {
       344.96,
       345.83,
       344.46,
-      345.74,
+      345.67,
       210_705 + 141_499 + 175_358 + 225_168 + 466_932 + 1_212_784,
     ]);
-    expect(series["5m"]).toBe(five);
+    expect(series["5m"].at(-1)).toEqual([at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.20, 345.67, 1_212_784]);
+    expect(series["5m"].slice(0, -1)).toEqual(five.slice(0, -1));
   });
 
   it("settles a finished half-day hour from the daily close when 5-minute bars stop at 12:45", () => {
@@ -600,7 +601,10 @@ describe("early-close hourly restamp", () => {
       740.23,
       27_997_500 - 4_401_612,
     ]);
+    expect(series["5m"].at(-1)).toEqual([at("2026-12-24T17:45:00Z"), 739.12, 740.23, 739.05, 740.23, 130_477]);
+    expect(series["30m"][0]).toEqual([at("2026-12-24T17:30:00Z"), 740.22, 740.29, 738.86, 740.23, 1_994_701]);
     expect(reconcileEquityVolumes(series, at("2026-12-26T01:00:00Z"))["1h"]).toBe(series["1h"]);
+    expect(reconcileEquityVolumes(series, at("2026-12-26T01:00:00Z"))["5m"]).toBe(series["5m"]);
   });
 
   it("does not settle an unfinished half-day hour from a 5-minute grid that stops at 12:45", () => {
@@ -610,10 +614,11 @@ describe("early-close hourly restamp", () => {
     ];
     const hours = [ohlc("2026-12-24T18:00:00Z", 740.22, 740.32, 738.86, 738.96, 0)];
     const series = reconcileEquityVolumes(
-      { "5m": five, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 736.62, 740.47, 736.27, 739.30, 20_000_000)] },
+      { "5m": five, "1h": hours, "1d": [ohlc("2026-12-24T14:30:00Z", 736.62, 740.47, 736.27, 740.23, 20_000_000)] },
       at("2026-12-24T17:50:00Z"),
     );
     expect(series["1h"]).toEqual([[at("2026-12-24T17:30:00Z"), 740.22, 740.32, 738.86, 738.96, 0]]);
+    expect(series["5m"].at(-1)[4]).toBe(739.30);
   });
 
   it("rebuilds a historical half-day hour from 30-minute bars after the 5-minute window has rolled off", () => {
@@ -627,8 +632,31 @@ describe("early-close hourly restamp", () => {
       { "30m": thirty, "1h": hours, "1d": [ohlc("2026-11-27T14:30:00Z", 358.40, 359.07, 355.64, 358.75, 20_000_000)] },
       at("2026-12-24T19:00:00Z"),
     );
-    expect(series["1h"][1]).toEqual([at("2026-11-27T17:30:00Z"), 358.02, 359.07, 357.46, 358.70, 3_742_467]);
+    expect(series["1h"][1]).toEqual([at("2026-11-27T17:30:00Z"), 358.02, 359.07, 357.46, 358.75, 3_742_467]);
+    expect(series["30m"][0]).toEqual([at("2026-11-27T17:30:00Z"), 358.02, 359.07, 357.46, 358.75, 3_742_467]);
     expect(series["1h"][2][0]).toBe(at("2026-11-30T14:30:00Z"));
+  });
+
+  it("does not rewrite a regular session's last continuous print to the daily close", () => {
+    const five = [ohlc("2026-12-23T20:55:00Z", 342.19, 342.64, 342.05, 342.34, 2_125_164)];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "1d": [ohlc("2026-12-23T14:30:00Z", 342.47, 343.11, 340.38, 342.43, 24_436_300)] },
+      at("2026-12-24T01:00:00Z"),
+    );
+    expect(series["5m"]).toBe(five);
+  });
+
+  it("still settles a half-day last bar after the next session has been appended", () => {
+    const five = [
+      ohlc("2026-12-24T17:55:00Z", 345.39, 345.83, 345.20, 345.74, 1_212_784),
+      ohlc("2026-12-28T14:30:00Z", 346.00, 347.00, 345.00, 346.50, 1_000),
+    ];
+    const series = reconcileEquityVolumes(
+      { "5m": five, "1d": [ohlc("2026-12-24T14:30:00Z", 343.58, 345.83, 342.60, 345.67, 12_929_900)] },
+      at("2026-12-28T15:00:00Z"),
+    );
+    expect(series["5m"][0]).toEqual([at("2026-12-24T17:55:00Z"), 345.39, 345.83, 345.20, 345.67, 1_212_784]);
+    expect(series["5m"][1]).toEqual(five[1]);
   });
 });
 
