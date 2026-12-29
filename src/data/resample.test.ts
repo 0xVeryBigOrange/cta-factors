@@ -277,6 +277,32 @@ describe("tencent parsers", () => {
     expect(seen.filter((url) => url.includes("usJPM.OQ"))).toHaveLength(2);
   });
 
+  it("skips a one-bar stub from the wrong exchange suffix", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      seen.push(href);
+      const stub = [["2026-12-28", "310", "311", "312", "309", "1000"]];
+      const history = [
+        ["2026-12-24", "308", "311", "312", "307", "1000"],
+        ["2026-12-26", "311", "310", "312", "309", "1000"],
+        ["2026-12-28", "310", "311", "312", "309", "1000"],
+      ];
+      const code = href.includes("usJPM.N") ? "usJPM.N" : href.includes("usJPM.OQ") ? "usJPM.OQ" : "";
+      const day = code === "usJPM.N" ? history : code === "usJPM.OQ" ? stub : [];
+      return Promise.resolve(
+        new Response(JSON.stringify({ code: 0, data: code ? { [code]: { day } } : {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    });
+    expect(await resolveTencentCode("JPM", undefined)).toBe("usJPM.N");
+    expect(seen.some((url) => url.includes("usJPM.OQ"))).toBe(true);
+    expect(seen.some((url) => url.includes("usJPM.N"))).toBe(true);
+    expect(await resolveTencentCode("JPM", undefined)).toBe("usJPM.N");
+  });
+
   it("remembers a suffix only after every candidate answered without bars", async () => {
     const seen: string[] = [];
     vi.stubGlobal("fetch", (url: string) => {

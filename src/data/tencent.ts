@@ -162,21 +162,31 @@ export function clearTencentCodeCache(): void {
   CODE_CACHE.clear();
 }
 
+/** Probe length for suffix lookup. A wrong venue often answers with one latest session. */
+const TENCENT_RESOLVE_BARS = 3;
+
 export async function resolveTencentCode(symbol: string, preset: string | undefined, signal?: AbortSignal): Promise<string | null> {
   const cached = CODE_CACHE.get(symbol);
   if (cached !== undefined) return cached;
   let failed = false;
+  let best: { code: string; bars: number } | null = null;
   for (const code of knownTencentCode(symbol, preset)) {
     try {
-      const candles = await fetchTencentKlines(code, "day", 3, signal);
-      if (candles.length) {
-        CODE_CACHE.set(symbol, code);
-        return code;
-      }
+      const candles = await fetchTencentKlines(code, "day", TENCENT_RESOLVE_BARS, signal);
+      if (candles.length > (best?.bars ?? 0)) best = { code, bars: candles.length };
+      // A full page means this suffix is the listed venue. A one-bar stub is
+      // not enough: usJPM.OQ and usIWM.OQ do that while .N / .AM hold history.
+      if (candles.length >= TENCENT_RESOLVE_BARS) break;
     } catch (error) {
       if (isAbort(error) || signal?.aborted) throw error;
       failed = true;
     }
+  }
+  if (best) {
+    // Keep a one-bar answer only when every candidate finished. A later 5xx
+    // might have been the real venue, and caching the stub would stick.
+    if (!failed || best.bars >= 2) CODE_CACHE.set(symbol, best.code);
+    return best.code;
   }
   // A timeout or 5xx is not a missing ticker. Caching that miss would keep a
   // custom symbol blank after Tencent recovers.
