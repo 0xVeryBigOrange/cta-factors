@@ -1,4 +1,4 @@
-import { fetchJson, gates, HttpError, isAbort } from "./http";
+import { fetchJson, gates, HttpError, isAbort, SKIPPED_STATUS, sourceIsDown } from "./http";
 import type { Derivatives } from "../factors/catalog";
 
 type FundingPoint = { time: number; rate: number };
@@ -11,6 +11,30 @@ type FundingPoint = { time: number; rate: number };
  */
 const FUNDING_HISTORY_MS = 86 * 24 * 60 * 60_000;
 const MAX_FUNDING_PAGES = 3;
+/** Same window as the crypto candle chain. Futures hosts are cooled on their own. */
+const COOLDOWN_MS = 3 * 60_000;
+
+const cooldown = new Map<string, number>();
+
+function cooled(id: string): boolean {
+  return (cooldown.get(id) ?? 0) > Date.now();
+}
+
+function penalize(id: string): void {
+  cooldown.set(id, Date.now() + COOLDOWN_MS);
+}
+
+/** Skip a futures host that just failed, and record that failure before the gate moves on. */
+function sourceHooks(id: string): { beforeFetch: () => boolean; onUnavailable: () => void } {
+  return {
+    beforeFetch: () => !cooled(id),
+    onUnavailable: () => penalize(id),
+  };
+}
+
+export function clearDerivCooldown(): void {
+  cooldown.clear();
+}
 
 type Stat = {
   time?: number;
@@ -34,7 +58,7 @@ function mergePoints<T extends { time: number }>(groups: T[][]): T[] {
 
 async function gateStats(contract: string, interval: string, limit: number, signal?: AbortSignal): Promise<Stat[]> {
   const url = `https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract=${contract}&interval=${interval}&limit=${limit}`;
-  const data = await fetchJson(url, { source: "gate", gate: gates.gate, signal });
+  const data = await fetchJson(url, { source: "gate", gate: gates.gate, signal, ...sourceHooks("gate") });
   if (!Array.isArray(data) || data.length === 0) throw new HttpError("gate empty", 404, "gate");
   return data as Stat[];
 }
@@ -109,7 +133,9 @@ async function gateFunding(contract: string, signal?: AbortSignal): Promise<Fund
         source: "gate",
         gate: gates.gate,
         signal,
-        ...(page === 0 ? {} : { rateLimitRetries: 0 }),
+        // A later page is optional. A 429 there must not cool Gate: the newest
+        // funding rows are already usable, and weekly momentum can stay short.
+        ...(page === 0 ? sourceHooks("gate") : { rateLimitRetries: 0 }),
       });
       return parseGateFunding(raw);
     },
@@ -126,7 +152,7 @@ async function bitgetFunding(symbol: string, signal?: AbortSignal): Promise<Fund
         source: "bitget",
         gate: gates.bitget,
         signal,
-        ...(page === 0 ? {} : { rateLimitRetries: 0 }),
+        ...(page === 0 ? sourceHooks("bitget") : { rateLimitRetries: 0 }),
       });
       return parseBitgetFunding(raw);
     },
@@ -157,6 +183,7 @@ async function fromGate(base: string, signal?: AbortSignal): Promise<{ data: Der
       source: "gate",
       gate: gates.gate,
       signal,
+      ...sourceHooks("gate"),
     }),
   ]);
   const stats = [intraday, hourly, daily];
@@ -187,11 +214,13 @@ async function fromBitget(base: string, signal?: AbortSignal): Promise<{ data: D
       source: "bitget",
       gate: gates.bitget,
       signal,
+      ...sourceHooks("bitget"),
     }),
     fetchJson(`https://api.bitget.com/api/v2/mix/market/ticker?symbol=${symbol}&productType=USDT-FUTURES`, {
       source: "bitget",
       gate: gates.bitget,
       signal,
+      ...sourceHooks("bitget"),
     }),
   ]);
   const fundingRows = fundingRaw;
@@ -213,10 +242,25 @@ async function fromBitget(base: string, signal?: AbortSignal): Promise<{ data: D
 }
 
 export async function fetchDerivatives(base: string, signal?: AbortSignal): Promise<{ data: Derivatives; source: string }> {
-  try {
-    return await fromGate(base, signal);
-  } catch (error) {
-    if (isAbort(error)) throw error;
-    return fromBitget(base, signal);
+  let lastError: unknown = null;
+  if (!cooled("gate")) {
+    try {
+      return await fromGate(base, signal);
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      lastError = error;
+      if (!(error instanceof HttpError && error.status === SKIPPED_STATUS) && sourceIsDown(error)) penalize("gate");
+    }
   }
+  if (!cooled("bitget")) {
+    try {
+      return await fromBitget(base, signal);
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      if (!(error instanceof HttpError && error.status === SKIPPED_STATUS) && sourceIsDown(error)) penalize("bitget");
+      lastError = error;
+    }
+  }
+  if (lastError instanceof Error) throw lastError;
+  throw new HttpError("衍生品数据不可用", 503, "derivatives");
 }
