@@ -94,7 +94,7 @@ const EMPTY_SNAPSHOT: EngineSnapshot = {
   total: 0,
 };
 
-class Engine {
+export class Engine {
   private items: WatchItem[] = [];
   private active: WatchItem | null = null;
   private series: Record<string, SeriesSnap> = {};
@@ -289,35 +289,46 @@ class Engine {
       this.deriv = { ...this.deriv, [key]: { ...(current ?? emptyDeriv()), status: "loading" } };
       this.commit();
     }
-    try {
-      const [result, quote] = await Promise.all([fetchDerivatives(symbol, signal), fetchCryptoQuote(symbol, signal)]);
-      if (signal.aborted) return;
+    // Spot quotes and perpetual stats fail independently. Promise.all used to
+    // drop a finished quote whenever Gate and Bitget futures were down.
+    const [derivResult, quoteResult] = await Promise.allSettled([
+      fetchDerivatives(symbol, signal),
+      fetchCryptoQuote(symbol, signal),
+    ]);
+    if (signal.aborted) return;
+    if (quoteResult.status === "rejected" && isAbort(quoteResult.reason)) return;
+    if (derivResult.status === "rejected" && isAbort(derivResult.reason)) return;
+    if (quoteResult.status === "fulfilled" && quoteResult.value) {
+      const quote = quoteResult.value;
+      this.quotes = {
+        ...this.quotes,
+        [key]: {
+          price: quote.price,
+          changePercent: quote.changePercent,
+          source: quote.source,
+          updatedAt: Date.now(),
+          name: displayName("crypto", symbol),
+        },
+      };
+    }
+    if (derivResult.status === "fulfilled") {
+      const result = derivResult.value;
       this.deriv = {
         ...this.deriv,
         [key]: { status: "ready", ...result.data, source: result.source, updatedAt: Date.now() },
       };
-      if (quote) {
-        this.quotes = {
-          ...this.quotes,
-          [key]: {
-            price: quote.price,
-            changePercent: quote.changePercent,
-            source: quote.source,
-            updatedAt: Date.now(),
-            name: displayName("crypto", symbol),
-          },
-        };
-      }
       this.commit();
-    } catch (error) {
-      if (isAbort(error)) return;
-      if (current?.status === "ready") return;
-      this.deriv = {
-        ...this.deriv,
-        [key]: { ...emptyDeriv("error"), error: "衍生品数据不可用（资金费率、持仓量等）", updatedAt: Date.now() },
-      };
-      this.commit();
+      return;
     }
+    if (current?.status === "ready") {
+      this.commit();
+      return;
+    }
+    this.deriv = {
+      ...this.deriv,
+      [key]: { ...emptyDeriv("error"), error: "衍生品数据不可用（资金费率、持仓量等）", updatedAt: Date.now() },
+    };
+    this.commit();
   }
 
   private async ensureStock(symbol: string): Promise<void> {
