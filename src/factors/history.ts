@@ -31,6 +31,16 @@ function ctxAt(ctx: FactorContext, time: number): FactorContext {
   };
 }
 
+/** Candle identity plus the derivatives snapshot the score actually reads. */
+function historyStamp(candles: Candle[], factor: Factor, ctx: FactorContext): string {
+  const last = candles[candles.length - 1];
+  const deriv = ctx.derivatives;
+  const derivStamp = deriv
+    ? `${deriv.funding.length}:${deriv.funding[0]?.time ?? 0}:${deriv.funding.at(-1)?.time ?? 0}:${deriv.oi.length}:${deriv.oi.at(-1)?.time ?? 0}:${deriv.lsr.length}:${deriv.lsr.at(-1)?.time ?? 0}:${deriv.lsr.at(-1)?.ratio ?? ""}`
+    : "none";
+  return `${factor.id}|${ctx.timeframe}|${ctx.symbol ?? ""}|${candles.length}|${last?.time ?? 0}|${last?.high ?? ""}|${last?.low ?? ""}|${last?.close ?? ""}|${last?.volume ?? ""}|${derivStamp}`;
+}
+
 function correlation(xs: number[], ys: number[]): number | null {
   if (xs.length !== ys.length || xs.length < 8) return null;
   const count = xs.length;
@@ -58,8 +68,7 @@ function correlation(xs: number[], ys: number[]): number | null {
  */
 export function factorHistory(candles: Candle[], factor: Factor, ctx: FactorContext): FactorStat {
   if (factor.id === "xs-mom" || factor.id === "basis") return EMPTY;
-  const last = candles[candles.length - 1];
-  const key = `${factor.id}|${ctx.timeframe}|${ctx.symbol ?? ""}|${candles.length}|${last?.time ?? 0}|${last?.close ?? ""}`;
+  const key = historyStamp(candles, factor, ctx);
   const cached = cache.get(key);
   if (cached) return cached;
   const horizon = 4;
