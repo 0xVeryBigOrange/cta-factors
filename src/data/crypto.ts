@@ -362,6 +362,22 @@ function krakenUnknownPair(error: string[] | undefined): boolean {
   return !!error?.some((item) => /unknown asset pair/i.test(item));
 }
 
+/**
+ * Kraken often answers HTTP 200 with an error body. A missing pair is local to
+ * that symbol. Rate limits, lockouts, and service errors mean the host is down.
+ */
+function krakenUnavailable(error: string[] | undefined): boolean {
+  if (!error?.length) return false;
+  return error.some((item) => !/unknown asset pair/i.test(item));
+}
+
+function throwIfKrakenUnavailable(data: { error?: string[] }): void {
+  if (!krakenUnavailable(data.error)) return;
+  const detail = data.error?.join("; ") || "unavailable";
+  const limited = data.error?.some((item) => /rate limit|lockout|too many/i.test(item));
+  throw new HttpError(`kraken ${detail}`, limited ? 429 : 503, "kraken");
+}
+
 function parseKrakenCandles(data: { error?: string[]; result?: Record<string, unknown> }): Candle[] {
   if (data.error?.length) return [];
   const rows = Object.entries(data.result ?? {}).find(([key]) => key !== "last")?.[1];
@@ -394,11 +410,15 @@ async function fromKraken(base: string, tf: Timeframe, signal?: AbortSignal): Pr
   const interval = tf === "1w" ? KRAKEN_INTERVAL["1d"] : KRAKEN_INTERVAL[tf];
   const [usdtPair, usdPair] = krakenPairs(base);
   const primary = await krakenOhlc(usdtPair, interval, signal);
+  // HTTP 200 plus "Rate limit exceeded" used to look like an empty book, so the
+  // next symbol asked Kraken again. Treat that body as the host being down.
+  throwIfKrakenUnavailable(primary);
   let candles = parseKrakenCandles(primary);
-  // An unknown USDT pair is not a Kraken outage. Ask the USD book once, and
-  // leave other Kraken errors alone so a later venue can still answer.
+  // An unknown USDT pair is not a Kraken outage. Ask the USD book once.
   if (!candles.length && krakenUnknownPair(primary.error)) {
-    candles = parseKrakenCandles(await krakenOhlc(usdPair, interval, signal));
+    const secondary = await krakenOhlc(usdPair, interval, signal);
+    throwIfKrakenUnavailable(secondary);
+    candles = parseKrakenCandles(secondary);
   }
   if (tf === "1w") return resample(candles, timeframeMs("1w"), MONDAY_UTC_MS);
   return candles;
