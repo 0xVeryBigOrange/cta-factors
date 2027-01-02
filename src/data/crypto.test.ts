@@ -439,6 +439,64 @@ describe("UTC session bars", () => {
     expect(seen.some((url) => url.includes("pair=ETHUSD&"))).toBe(false);
   });
 
+  it("cools Kraken after an HTTP 200 rate-limit body so the next symbol skips it", async () => {
+    const kraken: string[] = [];
+    const start = Date.UTC(2024, 0, 1);
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("kraken.com")) {
+        kraken.push(href);
+        return Promise.resolve(json({ error: ["EAPI:Rate limit exceeded"] }));
+      }
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio") || href.includes("bitget.com")) {
+        return Promise.resolve(json({}, 451));
+      }
+      if (href.includes("coinbase.com") && href.includes("granularity=3600")) {
+        const rows = Array.from({ length: 80 }, (_, index) => {
+          const time = Math.floor((start + (79 - index) * 3_600_000) / 1000);
+          return [time, 98, 102, 99, 100, 3];
+        });
+        return Promise.resolve(json(rows));
+      }
+      return Promise.resolve(json([]));
+    });
+
+    const first = await fetchCryptoCandles("ETH", "1h");
+    const second = await fetchCryptoCandles("SOL", "1h");
+    expect(first.source).toBe("Coinbase");
+    expect(second.source).toBe("Coinbase");
+    expect(kraken).toHaveLength(1);
+    expect(kraken[0]).toContain("pair=ETHUSDT");
+  });
+
+  it("still asks Kraken for the next symbol after a missing pair", async () => {
+    const kraken: string[] = [];
+    vi.stubGlobal("fetch", (url: string) => {
+      const href = String(url);
+      if (href.includes("binance") || href.includes("okx.com") || href.includes("gateio") || href.includes("bitget.com")) {
+        return Promise.resolve(json({}, 451));
+      }
+      if (href.includes("kraken.com")) {
+        kraken.push(href);
+        if (href.includes("pair=TRX")) return Promise.resolve(json({ error: ["EQuery:Unknown asset pair"] }));
+        const rows = Array.from({ length: 80 }, (_, index) => {
+          const time = Math.floor((Date.UTC(2024, 0, 1) + index * 3_600_000) / 1000);
+          return [time, "100", "110", "90", "105", "0", "12", 1];
+        });
+        return Promise.resolve(json({ error: [], result: { XETHZUSD: rows, last: rows.at(-1)?.[0] } }));
+      }
+      return Promise.resolve(json([]));
+    });
+
+    await expect(fetchCryptoCandles("TRX", "1h")).rejects.toBeInstanceOf(Error);
+    const next = await fetchCryptoCandles("ETH", "1h");
+    expect(next.source).toBe("Kraken");
+    expect(next.candles).toHaveLength(80);
+    expect(kraken.some((url) => url.includes("pair=TRXUSDT"))).toBe(true);
+    expect(kraken.some((url) => url.includes("pair=TRXUSD&"))).toBe(true);
+    expect(kraken.some((url) => url.includes("pair=ETHUSDT"))).toBe(true);
+  });
+
   it("asks Bitget for UTC-open daily and weekly bars when earlier venues are empty", async () => {
     const seen: string[] = [];
     vi.stubGlobal("fetch", (url: string) => {
